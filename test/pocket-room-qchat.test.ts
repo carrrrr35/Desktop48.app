@@ -1,9 +1,11 @@
 import type { WebContents } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  assertRoomWriteAllowed,
   cleanupRoomQChatSessions,
   handleRoomQChatEnter,
   handleRoomQChatLeave,
+  readRoomQChatHistory,
   resetRoomQChatSessions,
   sendRoomMessage,
 } from '../src/main/pocket48/pocket-room-qchat'
@@ -24,6 +26,7 @@ const { clientMock, authMock, sendMock, expireAuthMock } = vi.hoisted(() => ({
       subscribeCalls: Array<{ serverId: string, channelId: string, preferVisitor: boolean }>
       unsubscribeCalls: Array<{ serverId: string, channelId: string }>
       sendCalls: unknown[]
+      historyCalls: unknown[]
       destroyCalls: number
     }>,
     /** connect 行为覆写：抛错即模拟连接失败 */
@@ -34,6 +37,8 @@ const { clientMock, authMock, sendMock, expireAuthMock } = vi.hoisted(() => ({
     unsubscribeImpl: null as null | (() => Promise<void>),
     /** sendMessage 覆写；默认回成功 ACK */
     sendImpl: null as null | (() => Promise<{ msgIdClient: string, msgIdServer: string, time: number }>),
+    /** getHistoryMessages 覆写；默认空页 */
+    historyImpl: null as null | ((input: unknown) => Promise<any[]>),
   },
   authMock: {
     credentials: { accid: 'acc-me', token: 'im-token' } as { accid: string, token: string },
@@ -63,8 +68,8 @@ const { clientMock, authMock, sendMock, expireAuthMock } = vi.hoisted(() => ({
       teamLogo: string
       badge: string[]
     }>),
-    /** channelId → 服务端发言权限（cdTime 即真实冷却）；未设置 = 未知，按本地下限 */
-    permissions: {} as Record<string, { cdTime: number }>,
+    /** 未设置权限时，主进程应阻止推送与发言。 */
+    permissions: {} as Record<string, { cdTime: number, sendText?: boolean, serverId?: string } | Error>,
   },
   sendMock: { calls: [] as unknown[][] },
   expireAuthMock: vi.fn(),
@@ -77,11 +82,13 @@ vi.mock('../src/main/pocket48/nim-qchat', () => ({
   },
   NimQChatClient: class {
     connected = false
+    connection = Symbol('QChat connection')
     options: Record<string, unknown>
     connectCalls = 0
     subscribeCalls: Array<{ serverId: string, channelId: string, preferVisitor: boolean }> = []
     unsubscribeCalls: Array<{ serverId: string, channelId: string }> = []
     sendCalls: unknown[] = []
+    historyCalls: unknown[] = []
     destroyCalls = 0
 
     constructor(options: Record<string, unknown>) {
@@ -95,6 +102,11 @@ vi.mock('../src/main/pocket48/nim-qchat', () => ({
         await clientMock.connectImpl()
       this.connected = true
       ;(this.options.onConnected as (() => void) | undefined)?.()
+    }
+
+    confirmedConnection(serverId: string, channelId: string): symbol | undefined {
+      const subscribed = this.subscribeCalls.some(call => call.serverId === serverId && call.channelId === channelId)
+      return this.connected && subscribed ? this.connection : undefined
     }
 
     async subscribeChannel(serverId: string, channelId: string, preferVisitor = false): Promise<void> {
@@ -116,6 +128,11 @@ vi.mock('../src/main/pocket48/nim-qchat', () => ({
       return { msgIdClient: 'ack-client-1', msgIdServer: 'ack-server-1', time: 1728000009 }
     }
 
+    async getHistoryMessages(input: unknown): Promise<any[]> {
+      this.historyCalls.push(input)
+      return clientMock.historyImpl ? clientMock.historyImpl(input) : []
+    }
+
     destroy(): void {
       this.destroyCalls++
       this.connected = false
@@ -130,7 +147,9 @@ vi.mock('../src/main/pocket48/pocket-auth', () => ({
   getRoomSenderProfile: async () => (authMock.profileImpl ? authMock.profileImpl() : authMock.profile),
   getRoomPermissions: async (channelId: string) => {
     const permission = authMock.permissions[channelId]
-    return permission ? { sendText: true, roomRole: '0', followFlag: true, hasMsgBoard: true, ...permission } : null
+    if (permission instanceof Error)
+      throw permission
+    return permission ? { channelId, sendText: true, roomRole: '0', followFlag: true, hasMsgBoard: true, ...permission } : null
   },
   expireStoredAuth: expireAuthMock,
 }))
@@ -182,11 +201,12 @@ beforeEach(() => {
   clientMock.subscribeImpl = null
   clientMock.unsubscribeImpl = null
   clientMock.sendImpl = null
+  clientMock.historyImpl = null
   authMock.credentialsImpl = null
   authMock.profileImpl = null
   authMock.credentials = { accid: 'acc-me', token: 'im-token' }
   authMock.generation = 0
-  authMock.permissions = {}
+  authMock.permissions = { 222: { cdTime: 0 } }
   sendMock.calls = []
   expireAuthMock.mockClear()
   vi.useFakeTimers()
@@ -358,6 +378,122 @@ describe('pocket-room-qchat / 进房订阅', () => {
   })
 })
 
+describe('pocket-room-qchat / QChat 历史读取', () => {
+  const rawMessage = (time: number, msgIdServer: string) => ({
+    serverId: '111',
+    channelId: '222',
+    fromAccount: 'acc-1',
+    fromClientType: 0,
+    fromNick: '成员甲',
+    time,
+    type: 0,
+    body: `消息 ${msgIdServer}`,
+    attachment: '',
+    ext: '',
+    msgIdClient: `client-${msgIdServer}`,
+    msgIdServer,
+  })
+
+  it('建连和订阅期间只允许收状态，禁止提前读取、发言或接收实时内容', async () => {
+    const connect = Promise.withResolvers<void>()
+    const subscribe = Promise.withResolvers<void>()
+    clientMock.connectImpl = () => connect.promise
+    clientMock.subscribeImpl = () => subscribe.promise
+    const sender = fakeSender()
+    const entering = handleRoomQChatEnter('111', '222', sender)
+    await vi.advanceTimersByTimeAsync(0)
+    const client = clientMock.instances[0]
+    const push = client.options.onMessage as (message: unknown) => void
+    await expect(readRoomQChatHistory('111', '222', sender)).rejects.toThrow('尚未订阅')
+    connect.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    await expect(readRoomQChatHistory('111', '222', sender)).rejects.toThrow('尚未订阅')
+    await expect(sendRoomMessage('111', '222', sender, '测试')).rejects.toThrow('连接已失效')
+    push(rawMessage(1000, '1'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.historyCalls).toHaveLength(0)
+    expect(client.sendCalls).toHaveLength(0)
+    expect(sendMock.calls).not.toContainEqual([sender, 'pocketRoomBatch', expect.objectContaining({ kind: 'message' })])
+    subscribe.resolve()
+    await entering
+  })
+
+  it('同一窗口退房重进也不得收到上一轮订阅的历史回包', async () => {
+    const sender = fakeSender()
+    await handleRoomQChatEnter('111', '222', sender)
+    await handleRoomQChatEnter('111', '222', fakeSender())
+    const history = Promise.withResolvers<[]>()
+    clientMock.historyImpl = () => history.promise
+    const pending = readRoomQChatHistory('111', '222', sender)
+    await handleRoomQChatLeave('111', '222', sender)
+    await handleRoomQChatEnter('111', '222', sender)
+
+    history.resolve([])
+    await expect(pending).rejects.toThrow('房间连接已变更')
+  })
+
+  it('未订阅频道（含别的窗口订阅了同频道）：拒绝读取，不绕过订阅登记', async () => {
+    const sender = fakeSender()
+    await handleRoomQChatEnter('111', '222', sender)
+    const otherWindow = fakeSender()
+
+    await expect(readRoomQChatHistory('111', '222', otherWindow)).rejects.toThrow('房间历史尚未订阅')
+    await expect(readRoomQChatHistory('111', '333', sender)).rejects.toThrow('房间历史尚未订阅')
+  })
+
+  it('最新一页：走 24/16 查询参数，满页按最旧一条生成原始时间游标', async () => {
+    vi.setSystemTime(new Date('2026-12-26T08:00:00.000Z'))
+    const sender = fakeSender()
+    await handleRoomQChatEnter('111', '222', sender)
+    const rows = [
+      rawMessage(1728000002000, '300'),
+      rawMessage(1728000001000, '200'),
+      rawMessage(1728000001000, '199'),
+    ]
+    clientMock.historyImpl = async () => rows
+
+    const page = await readRoomQChatHistory('111', '222', sender, null, 3)
+
+    expect(clientMock.instances[0].historyCalls).toEqual([{
+      serverId: '111',
+      channelId: '222',
+      beginTime: 0,
+      endTime: Date.now(),
+      limit: 3,
+      reverse: false,
+    }])
+    expect(page.messages).toEqual(rows)
+    expect(page.nextCursor).toEqual({ time: 1728000001000, excludeMsgId: '199' })
+  })
+
+  it('带游标读更早一页：endTime / excludeMsgId 原样下发；不足一页即到底', async () => {
+    const sender = fakeSender()
+    await handleRoomQChatEnter('111', '222', sender)
+    clientMock.historyImpl = async () => [rawMessage(1728000000000, '150')]
+
+    const page = await readRoomQChatHistory('111', '222', sender, { time: 1728000001000, excludeMsgId: '199' }, 100)
+
+    expect(clientMock.instances[0].historyCalls[0]).toMatchObject({
+      endTime: 1728000001000,
+      excludeMsgId: '199',
+      limit: 100,
+      beginTime: 0,
+      reverse: false,
+    })
+    expect(page.nextCursor).toBeNull()
+  })
+
+  it('游标和条数非法：在访问协议层前拒绝', async () => {
+    const sender = fakeSender()
+    await handleRoomQChatEnter('111', '222', sender)
+
+    await expect(readRoomQChatHistory('111', '222', sender, { time: 0, excludeMsgId: '199' })).rejects.toThrow('历史消息游标无效')
+    await expect(readRoomQChatHistory('111', '222', sender, { time: 1728000001000, excludeMsgId: '' })).rejects.toThrow('历史消息游标无效')
+    await expect(readRoomQChatHistory('111', '222', sender, null, 101)).rejects.toThrow('历史消息条数无效')
+    expect(clientMock.instances[0].historyCalls).toEqual([])
+  })
+})
+
 describe('pocket-room-qchat / 退订与销毁', () => {
   it('最后订阅者退订：退频道、断连接、会话表清空（再发送即拒绝）', async () => {
     const sender = fakeSender()
@@ -367,7 +503,7 @@ describe('pocket-room-qchat / 退订与销毁', () => {
 
     expect(clientMock.instances[0].unsubscribeCalls).toEqual([{ serverId: '111', channelId: '222' }])
     expect(clientMock.instances[0].destroyCalls).toBe(1)
-    await expect(sendRoomMessage('111', '222', '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
+    await expect(sendRoomMessage('111', '222', sender, '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
   })
 
   it('多窗口同频道：一个窗口退订不断连，订阅仍在', async () => {
@@ -453,9 +589,12 @@ describe('pocket-room-qchat / 订阅簿记', () => {
     expect((await handleRoomQChatEnter('111', '222', second)).ok).toBe(false)
     expect(second.listenerCount()).toBe(0)
 
+    // 模拟原连接恢复，新窗口先前失败的登记不得复活。
+    clientMock.instances[0].connected = true
     sendMock.calls = []
     const onMessage = clientMock.instances[0].options.onMessage as (message: unknown) => void
     onMessage({ serverId: '111', channelId: '222' })
+    await vi.advanceTimersByTimeAsync(0)
     expect(sendMock.calls.filter(([target]) => target === second)).toHaveLength(0)
     expect(sendMock.calls.filter(([target]) => target === first)).toHaveLength(1)
   })
@@ -472,7 +611,7 @@ describe('pocket-room-qchat / 订阅簿记', () => {
     expect((await handleRoomQChatEnter('111', '222', sender)).ok).toBe(false)
     expect(connectedWhenSubscribing).toBe(true)
     expect(clientMock.instances[0].destroyCalls).toBe(1)
-    await expect(sendRoomMessage('111', '222', '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
+    await expect(sendRoomMessage('111', '222', sender, '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
   })
 
   it('建连途中的错误不推 disconnected（状态留在 connecting）', async () => {
@@ -500,10 +639,79 @@ describe('pocket-room-qchat / 发送', () => {
     return sender
   }
 
-  it('文本发送：回显由发送入参与 ACK 合成（ACK 只回 ID 与时刻）', async () => {
-    await enter()
+  it('同频道的只读窗口与未订阅窗口不能借用普通窗口权限', async () => {
+    const sender = await enter()
+    const preview = fakeSender()
+    await handleRoomQChatEnter('111', '222', preview, false, false, true)
+    sendMock.calls = []
+    const client = clientMock.instances[0]
+    const push = client.options.onMessage as (message: unknown) => void
+    push({ serverId: '111', channelId: '222' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sendMock.calls.map(([recipient]) => recipient)).toEqual([sender])
+    expect(() => assertRoomWriteAllowed(preview, '222')).toThrow('只读')
+    expect(() => assertRoomWriteAllowed(sender, '222')).not.toThrow()
+    await expect(sendRoomMessage('111', '222', preview, '测试')).rejects.toThrow('只读')
+    await expect(sendRoomMessage('111', '222', fakeSender(), '测试')).rejects.toThrow('连接已失效')
+    expect(client.sendCalls).toHaveLength(0)
+    await handleRoomQChatEnter('111', '222', preview)
+    expect(preview.listenerCount()).toBe(1)
+    expect(client.subscribeCalls).toHaveLength(1)
+    expect(() => assertRoomWriteAllowed(preview, '222')).not.toThrow()
+  })
 
-    const result = await sendRoomMessage('111', '222', '大家晚安')
+  it('权限查询异常只通知普通订阅窗口需要同步，不转发消息内容', async () => {
+    const sender = await enter()
+    await handleRoomQChatEnter('111', '222', fakeSender(), false, false, true)
+    const push = clientMock.instances[0].options.onMessage as (message: unknown) => void
+    sendMock.calls = []
+    authMock.permissions['222'] = new Error('请求超时')
+    push({ serverId: '111', channelId: '222', body: 'test' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sendMock.calls).toEqual([[sender, 'pocketRoomBatch', { kind: 'sync-needed', serverId: '111', channelId: '222' }]])
+  })
+
+  it('即使窗口声称是普通订阅，权限未知或归属错误也不能收实时消息或发言', async () => {
+    const sender = await enter()
+    const client = clientMock.instances[0]
+    const push = client.options.onMessage as (message: unknown) => void
+    sendMock.calls = []
+    authMock.permissions = {}
+    push({ serverId: '111', channelId: '222' })
+    await expect(sendRoomMessage('111', '222', sender, '测试')).rejects.toThrow('无法确认')
+    authMock.permissions['222'] = { cdTime: 0, serverId: 'other' }
+    push({ serverId: '111', channelId: '222' })
+    await expect(sendRoomMessage('111', '222', sender, '测试')).rejects.toThrow('无法确认')
+    authMock.permissions['222'] = new Error('无法进入', { cause: { kind: 'contribution' } })
+    push({ serverId: '111', channelId: '222' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sendMock.calls).toEqual([])
+    authMock.permissions['222'] = { cdTime: 0, sendText: false }
+    await expect(sendRoomMessage('111', '222', sender, '测试')).rejects.toThrow('禁止发言')
+    expect(client.sendCalls).toHaveLength(0)
+  })
+
+  it('等待权限或资料时切到只读，迟到的推送和发送都作废', async () => {
+    const sender = await enter()
+    const client = clientMock.instances[0]
+    const profile = Promise.withResolvers<typeof authMock.profile>()
+    authMock.profileImpl = () => profile.promise
+    const pending = sendRoomMessage('111', '222', sender, '测试')
+    await vi.advanceTimersByTimeAsync(0)
+    sendMock.calls = []
+    const push = client.options.onMessage as (message: unknown) => void
+    push({ serverId: '111', channelId: '222' })
+    await handleRoomQChatEnter('111', '222', sender, false, false, true)
+    profile.resolve(authMock.profile)
+    await expect(pending).rejects.toThrow('房间连接已变更')
+    expect(sendMock.calls).toEqual([])
+    expect(client.sendCalls).toHaveLength(0)
+  })
+
+  it('文本发送：回显由发送入参与 ACK 合成（ACK 只回 ID 与时刻）', async () => {
+    const sender = await enter()
+
+    const result = await sendRoomMessage('111', '222', sender, '大家晚安')
 
     expect(result.msgIdClient).toBe('ack-client-1')
     expect(result.message).toMatchObject({
@@ -529,12 +737,12 @@ describe('pocket-room-qchat / 发送', () => {
   })
 
   it('等待发言资料期间账号重置：旧会话不再发送消息', async () => {
-    await enter()
+    const sender = await enter()
     let release!: () => void
     authMock.profileImpl = () => new Promise((resolve) => {
       release = () => resolve(authMock.profile)
     })
-    const pending = sendRoomMessage('111', '222', '切号')
+    const pending = sendRoomMessage('111', '222', sender, '切号')
     expect(release).toBeTypeOf('function')
 
     resetRoomQChatSessions()
@@ -544,9 +752,9 @@ describe('pocket-room-qchat / 发送', () => {
   })
 
   it('回复发送：回显 type=100、附件带 replyInfo', async () => {
-    await enter()
+    const sender = await enter()
 
-    const result = await sendRoomMessage('111', '222', '不客气～', {
+    const result = await sendRoomMessage('111', '222', sender, '不客气～', {
       msgIdClient: 'orig-1',
       senderName: '成员甲',
       text: '谢谢应援',
@@ -560,45 +768,43 @@ describe('pocket-room-qchat / 发送', () => {
   })
 
   it('冷却 1.5s 内拒发；到点放行', async () => {
-    await enter()
-    await sendRoomMessage('111', '222', '第一条')
+    const sender = await enter()
+    await sendRoomMessage('111', '222', sender, '第一条')
 
     await vi.advanceTimersByTimeAsync(1400)
-    await expect(sendRoomMessage('111', '222', '太快')).rejects.toThrow('发送太快，请')
+    await expect(sendRoomMessage('111', '222', sender, '太快')).rejects.toThrow('发送太快，请')
 
     await vi.advanceTimersByTimeAsync(200)
-    await expect(sendRoomMessage('111', '222', '第二条')).resolves.toMatchObject({ msgIdServer: 'ack-server-1' })
+    await expect(sendRoomMessage('111', '222', sender, '第二条')).resolves.toMatchObject({ msgIdServer: 'ack-server-1' })
   })
 
   it('服务端 cdTime 才是真实窗口：1.5s 后仍拒发，满 10s 才放行', async () => {
     // 实测：常规房间 userFunction.cdTime=10，只按本地 1.5s 放行等于把拒绝留给服务端
     authMock.permissions['222'] = { cdTime: 10 }
-    await enter()
-    // 进房预热是后台任务：先让权限回包落地，再发第一条
-    await vi.advanceTimersByTimeAsync(0)
-    await sendRoomMessage('111', '222', '第一条')
+    const sender = await enter()
+    await sendRoomMessage('111', '222', sender, '第一条')
 
     await vi.advanceTimersByTimeAsync(2000)
-    await expect(sendRoomMessage('111', '222', '太快')).rejects.toThrow('发送太快，请 8 秒后再试')
+    await expect(sendRoomMessage('111', '222', sender, '太快')).rejects.toThrow('发送太快，请 8 秒后再试')
 
     await vi.advanceTimersByTimeAsync(8100)
-    await expect(sendRoomMessage('111', '222', '第二条')).resolves.toMatchObject({ msgIdServer: 'ack-server-1' })
+    await expect(sendRoomMessage('111', '222', sender, '第二条')).resolves.toMatchObject({ msgIdServer: 'ack-server-1' })
   })
 
   it('发送失败：冷却清零（网络抖动不该让用户干等 1.5s）', async () => {
-    await enter()
+    const sender = await enter()
     clientMock.sendImpl = async () => {
       throw new Error('发送被拒')
     }
 
-    await expect(sendRoomMessage('111', '222', '失败一条')).rejects.toThrow('发送被拒')
+    await expect(sendRoomMessage('111', '222', sender, '失败一条')).rejects.toThrow('发送被拒')
 
     clientMock.sendImpl = null
-    await expect(sendRoomMessage('111', '222', '重发')).resolves.toBeTruthy()
+    await expect(sendRoomMessage('111', '222', sender, '重发')).resolves.toBeTruthy()
   })
 
   it('未订阅的频道：拒绝发送（防切房后发到旧频道）', async () => {
-    await expect(sendRoomMessage('999', '888', '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
+    await expect(sendRoomMessage('999', '888', fakeSender(), '在吗')).rejects.toThrow('房间连接已失效，请重新进入房间')
   })
 })
 
@@ -634,6 +840,7 @@ describe('pocket-room-qchat / 广播去重与并发订阅', () => {
       time: 1728000010,
     })
 
+    await vi.advanceTimersByTimeAsync(0)
     // 222 的消息不推给只订 333 的 winB
     expect(sendMock.calls.filter(call => call[0] === winA)).toHaveLength(1)
     expect(sendMock.calls.filter(call => call[0] === winB)).toHaveLength(0)

@@ -1,4 +1,4 @@
-import type { FloatPlayerKind, FloatPlayerPayload, PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomPermission, PocketRoomQChatMessage, PocketServerDetail } from '@preload/ipc-contract'
+import type { FloatPlayerKind, FloatPlayerPayload, PocketRoomBatch, PocketRoomChannel, PocketRoomGate, PocketRoomPermission, PocketRoomQChatHistoryCursor, PocketRoomQChatHistoryPage, PocketRoomQChatMessage, PocketServerDetail } from '@preload/ipc-contract'
 import type { PocketRoomMessageView } from '../src/renderer/src/utils/pocket-room-message'
 import type { RoomSnapshotRow } from '../src/renderer/src/utils/room-list-snapshot'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,6 +7,13 @@ import { pocketAccountKey } from '../src/common/pocket-accounts'
 import { normalizePocketRoomMessage } from '../src/renderer/src/utils/pocket-room-message'
 import { parseRoomListSnapshot, ROOM_LIST_SNAPSHOT_KEY, serializeRoomListSnapshot } from '../src/renderer/src/utils/room-list-snapshot'
 import { ROOM_SERVER_ICON_CACHE_KEY } from '../src/renderer/src/utils/room-server-icon-cache'
+import {
+  grantSmallRoomHistoryPreview,
+  hasSmallRoomHistoryPreview,
+  isSmallRoomHistoryPreviewSecret,
+  SMALL_ROOM_HISTORY_PREVIEW_STORAGE_KEY,
+  smallRoomHistoryPreviewAccountKey,
+} from '../src/renderer/src/utils/small-room-history-preview'
 
 /**
  * use-pocket-rooms 编排层：关注名单合并、房间遍历（过滤无房间）、左列预览、消息拉取 / 轮询 /
@@ -223,6 +230,8 @@ interface SetupOptions {
   roomPermissionErrors?: Record<string, string>
   /** channelId → 发言权限；未设置 = 未知（null，不禁用输入） */
   roomPermissions?: Record<string, PocketRoomPermission>
+  /** channelId → QChat 历史分页：key = 'latest'（首屏）或 `${time}:${excludeMsgId}`（更早页） */
+  qchatHistoryPages?: Record<string, Record<string, PocketRoomQChatHistoryPage>>
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -237,6 +246,7 @@ async function setup(options: SetupOptions = {}) {
     channelFetched: [] as number[],
     lastMessageFetched: [] as string[][],
     messageFetched: [] as Array<{ channelId: string, nextTime: number, scope: 'member' | 'all' }>,
+    qchatHistoryFetched: [] as Array<{ serverId: string, channelId: string, before: PocketRoomQChatHistoryCursor | null, limit: number }>,
     essenceFetched: [] as Array<{ channelId: string, nextTime: number }>,
     serverChannelsFetched: [] as string[],
     serverDetailFetched: [] as Array<{ serverId: string, force: boolean }>,
@@ -322,6 +332,16 @@ async function setup(options: SetupOptions = {}) {
           ?? options.roomPages?.[channelId]?.[nextTime]
           ?? { nextTime: 0, messages: [] }
         return page
+      }),
+      pocketGetRoomQChatHistory: vi.fn(async (serverId: string, channelId: string, before: PocketRoomQChatHistoryCursor | null = null, limit = 100) => {
+        calls.qchatHistoryFetched.push({
+          serverId,
+          channelId,
+          before: before ? { ...before } : null,
+          limit,
+        })
+        const key = before ? `${before.time}:${before.excludeMsgId}` : 'latest'
+        return options.qchatHistoryPages?.[channelId]?.[key] ?? { messages: [], nextCursor: null }
       }),
       // 精华消息：默认空列表（房间没有精华时顶部条不渲染），按 channelId + nextTime 取配置页
       pocketGetRoomEssenceMessages: vi.fn(async (channelId: string, _serverId: string, nextTime = 0) => {
@@ -560,7 +580,7 @@ afterEach(async () => {
   for (const extra of extraScopes.splice(0))
     extra.stop()
   // 登录态是模块级单例：收尾必须在实例全部 stop 之后，翻转才不会唤醒 watch(loggedIn)
-  authMock.state.value = { ...authMock.state.value, userId: '999', loggedIn: true }
+  authMock.state.value = { ...authMock.state.value, accountId: '', userId: '999', loggedIn: true }
   await Promise.resolve()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
@@ -2030,6 +2050,268 @@ describe('use-pocket-rooms / 选中连房与消息流', () => {
     } satisfies SetupOptions
   }
 
+  it('答题时切到别的成员：迟到的成功回包不解锁、不重开旧频道', async () => {
+    const { api, calls, digest } = await setup(smallRoomAnswerFixture())
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    const pending = Promise.withResolvers<{ ok: boolean }>()
+    vi.mocked(window.mainAPI.pocketCheckRoomAnswer).mockReturnValueOnce(pending.promise)
+    const submitting = api.unlockSmall('open-sesame')
+    await api.selectRoom(10002)
+    pending.resolve({ ok: true })
+    await submitting
+    expect(api.selectedUserId.value).toBe(10002)
+    expect(api.chatStatus.value).toBe('ready')
+    expect(digest()).toEqual([['粉丝甲', '另一人留言', 110]])
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001', 'ch-10002'])
+    const { isSmallRoomUnlocked } = await import('@renderer/utils/small-room-unlock')
+    expect(isSmallRoomUnlocked('ch-10001-small')).toBe(false)
+  })
+
+  it('同一账号条目切换关联身份：丢弃旧身份的答题回包与题面', async () => {
+    const { api } = await setup(smallRoomAnswerFixture())
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    const pending = Promise.withResolvers<{ ok: boolean }>()
+    vi.mocked(window.mainAPI.pocketCheckRoomAnswer).mockReturnValueOnce(pending.promise)
+    const submitting = api.unlockSmall('open-sesame')
+    authMock.state.value = { ...authMock.state.value, userId: '998' }
+    await vi.advanceTimersByTimeAsync(0)
+    pending.resolve({ ok: true })
+    await submitting
+    expect(api.smallChannel.value).toBeNull()
+    expect(api.smallQuestion.value).toBeNull()
+    expect(api.messages.value).toEqual([])
+    const { isSmallRoomUnlocked } = await import('@renderer/utils/small-room-unlock')
+    expect(isSmallRoomUnlocked('ch-10001-small')).toBe(false)
+  })
+
+  it('门禁尚未返回就切到小房间：共用在途请求，未确认前不启动普通进房', async () => {
+    const { api, calls } = await setup(smallRoomAnswerFixture())
+    const pending = Promise.withResolvers<PocketRoomGate>()
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockReturnValueOnce(pending.promise)
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    const entering = api.setViewMode('small')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.currentChannelId.value).toBe('')
+    pending.resolve({ kind: 'question', status: 2001, message: '' })
+    await entering
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallQuestion.value?.questionId).toBe('q1')
+    expect(window.mainAPI.pocketGetRoomGate).toHaveBeenCalledTimes(1)
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+    expect(calls.essenceFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+    expect(calls.qchatEntered.map(item => item.channelId)).toEqual(['ch-10001'])
+  })
+
+  it('门禁检查期间换号：旧请求不能再拿新身份查询题面', async () => {
+    const { api, calls } = await setup(smallRoomAnswerFixture())
+    const pending = Promise.withResolvers<PocketRoomGate>()
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockReturnValueOnce(pending.promise)
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(window.mainAPI.pocketGetRoomGate).toHaveBeenCalledTimes(1)
+    authMock.state.value = { ...authMock.state.value, userId: '998' }
+    await vi.advanceTimersByTimeAsync(0)
+    pending.resolve({ kind: 'question', message: '' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls.roomQuestionsFetched).toEqual([])
+    expect(api.smallQuestion.value).toBeNull()
+  })
+
+  it('门禁检查失败时不放行，重新进房可重试', async () => {
+    const { api, calls } = await setup(smallRoomAnswerFixture())
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockRejectedValue(new Error('请求超时'))
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect(api.currentChannelId.value).toBe('')
+    expect(api.smallGateConfirmed.value).toBe(false)
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockResolvedValue(null)
+    await api.setViewMode('room')
+    await api.setViewMode('small')
+    expect(api.currentChannelId.value).toBe('ch-10001-small')
+    expect(api.chatStatus.value).toBe('ready')
+  })
+
+  it('正在看的小房间被换成新频道：清空旧列表，先判定新门禁', async () => {
+    const fixture = smallRoomAnswerFixture()
+    const { api, calls } = await setup({
+      ...fixture,
+      roomQuestions: { 'new-small': { questionId: 'new', question: '新的问题' } },
+      refreshSmallChannels: { 10001: { serverId: 'srv-10001', channelId: 'new-small' } },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.messages.value).toHaveLength(1)
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.viewMode.value).toBe('small')
+    expect(api.smallQuestion.value?.questionId).toBe('new')
+    expect(api.messages.value).toEqual([])
+    expect(api.currentChannelId.value).toBe('')
+    expect(calls.qchatLeft).toContainEqual(fixture.smallChannels[10001])
+    expect(calls.messageFetched.map(item => item.channelId)).not.toContain('new-small')
+  })
+
+  it('同房复查期间切换消息范围：通过后刷新，拒绝后清空并退订，再次开放可重进', async () => {
+    const id = 'ch-10001-small'
+    const { api, calls } = await setup({ ...smallRoomAnswerFixture(), roomGates: { [id]: null } })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.messages.value).toHaveLength(1)
+
+    async function recheck(scope: 'member' | 'all', result: PocketRoomGate | null) {
+      const pending = Promise.withResolvers<PocketRoomGate | null>()
+      vi.mocked(window.mainAPI.pocketGetRoomGate).mockReturnValueOnce(pending.promise)
+      vi.setSystemTime(Date.now() + 310000)
+      await api.selectRoom(10001)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(api.smallLocked.value).toBe(true)
+      expect(api.smallQuestionLoading.value).toBe(true)
+      expect(api.smallGateConfirmed.value).toBe(false)
+      expect(api.currentChannelId.value).toBe(id)
+      const before = calls.messageFetched.length
+      api.messageScope.value = scope
+      expect(calls.messageFetched).toHaveLength(before)
+      pending.resolve(result)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    await recheck('all', null)
+    expect(calls.messageFetched.at(-1)?.scope).toBe('all')
+    await recheck('member', { kind: 'chicken-leg', message: '门槛变化' })
+    expect(api.smallGateNotice.value?.kind).toBe('chicken-leg')
+    expect(api.smallGateConfirmed.value).toBe(true)
+    expect(api.messages.value).toEqual([])
+    expect(api.currentChannelId.value).toBe('')
+    expect(calls.qchatLeft.some(item => item.channelId === id)).toBe(true)
+
+    vi.setSystemTime(Date.now() + 310000)
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.viewMode.value).toBe('small')
+    expect(api.smallLocked.value).toBe(false)
+    expect(api.chatStatus.value).toBe('ready')
+    expect(api.messages.value).toHaveLength(1)
+  })
+
+  it('离开后回到同一个频道：首次进房的迟到权限不覆盖新的禁言和送礼状态', async () => {
+    const permission = { sendText: false, sendGift: false, cdTime: 10, roomRole: '0', followFlag: true, hasMsgBoard: true }
+    const { api } = await setup({ pocketIds: [10001, 10002], roomPermissions: { 'ch-10001': permission } })
+    const pending = Promise.withResolvers<PocketRoomPermission>()
+    vi.mocked(window.mainAPI.pocketGetRoomPermissions).mockReturnValueOnce(pending.promise)
+    await api.load()
+    await api.selectRoom(10001)
+    await api.selectRoom(10002)
+    await api.selectRoom(10001)
+    pending.resolve({ ...permission, sendText: true, sendGift: true, hasMsgBoard: false })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.canSpeak.value).toBe(false)
+    expect(api.canSendGift.value).toBe(false)
+    expect(api.roomClosed.value).toBe(false)
+  })
+
+  it('原频道被删除后发现的新频道也要先检查门禁', async () => {
+    const { api, calls } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId: 'srv-10001', channelId: 'old' } },
+      refreshSmallChannels: { 10001: { serverId: 'srv-10001', channelId: 'replacement' } },
+      roomGates: {
+        old: { kind: 'unknown', message: '频道不存在' },
+        replacement: { kind: 'contribution', message: '需要贡献' },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect(api.smallChannel.value?.channelId).toBe('replacement')
+    expect(api.smallGateNotice.value?.kind).toBe('contribution')
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+  })
+
+  it('同一频道换题后重新验证，之前通过的题目不再放行', async () => {
+    const fixture = smallRoomAnswerFixture()
+    const { api } = await setup(fixture)
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect((await api.unlockSmall('open-sesame')).ok).toBe(true)
+    fixture.roomQuestions['ch-10001-small'] = { questionId: 'q3', question: '新问题' }
+    vi.setSystemTime(Date.now() + 310000)
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.smallQuestion.value?.questionId).toBe('q3')
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.messages.value).toEqual([])
+  })
+
+  it('小房间门禁直接回报已关闭：显示关闭态，不拉消息或订阅', async () => {
+    const id = 'ch-10001-small'
+    const { api, calls } = await setup({
+      ...smallRoomAnswerFixture(),
+      roomGates: { [id]: { kind: 'unknown', status: 500, message: '房间已关闭' } },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.smallRoomClosed.value).toBe(true)
+    expect(api.roomClosed.value).toBe(false)
+
+    await api.setViewMode('small')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.roomClosed.value).toBe(true)
+    expect(api.smallLocked.value).toBe(false)
+    expect(api.smallGateNotice.value).toBeNull()
+    expect(api.chatStatus.value).toBe('ready')
+    expect(calls.messageFetched.map(item => item.channelId)).not.toContain(id)
+    expect(calls.essenceFetched.map(item => item.channelId)).not.toContain(id)
+    expect(calls.qchatEntered.map(item => item.channelId)).not.toContain(id)
+  })
+
+  it('同房复查发现小房间关闭：清空消息并退订，重新开放后可再次进房', async () => {
+    const id = 'ch-10001-small'
+    const { api, calls } = await setup({ ...smallRoomAnswerFixture(), roomGates: { [id]: null } })
+    await api.load()
+    await api.selectRoom(10001)
+    await api.setViewMode('small')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.messages.value).toHaveLength(1)
+
+    vi.setSystemTime(Date.now() + 310000)
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockResolvedValueOnce({ kind: 'unknown', status: 500, message: '房间关闭中' })
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.roomClosed.value).toBe(true)
+    expect(api.messages.value).toEqual([])
+    expect(calls.qchatLeft.map(item => item.channelId)).toContain(id)
+
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.roomClosed.value).toBe(false)
+    expect(api.currentChannelId.value).toBe(id)
+    expect(api.messages.value).toHaveLength(1)
+    expect(calls.qchatEntered.filter(item => item.channelId === id)).toHaveLength(2)
+  })
+
   it('关闭小房间不污染大房间关闭态：按频道分别判定，切视图互不串台', async () => {
     const { api, calls } = await setup({
       pocketIds: [10001],
@@ -2212,6 +2494,369 @@ describe('use-pocket-rooms / 选中连房与消息流', () => {
       .toEqual([['粉丝甲', '小房间密语', 300]])
     // 全程只有第一次那一声校验
     expect(calls.answerChecks.map(item => item.answer)).toEqual(['open-sesame'])
+  })
+})
+
+describe('use-pocket-rooms / 未解锁小房间的 QChat 历史预览', () => {
+  const serverId = 'srv-10001'
+  const smallId = 'ch-10001-small'
+  const previewSecret = '18951002'
+
+  function previewMessage(id: string, time: number, text: string): PocketRoomQChatMessage {
+    return qchatMsg({
+      serverId,
+      channelId: smallId,
+      msgIdClient: id,
+      msgIdServer: `server-${id}`,
+      time,
+      body: text,
+      ext: extOf(10001, '甲'),
+    })
+  }
+
+  it('默认只显示原门禁；输入约定秘钥才本地进入 QChat 历史预览且不调用服务端校验', async () => {
+    const { api, calls, digest } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      roomPages: {
+        'ch-10001': { 0: { nextTime: 0, messages: [roomMsg('a', 100, '大房间留言')] } },
+      },
+      qchatHistoryPages: {
+        [smallId]: {
+          latest: {
+            nextCursor: null,
+            messages: [
+              previewMessage('h-new', 1728000002, '未答题也能看的新消息'),
+              previewMessage('h-old', 1728000001, '未答题也能看的旧消息'),
+            ],
+          },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+
+    await api.setViewMode('small')
+
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(api.messages.value).toEqual([])
+    expect(calls.qchatEntered).not.toContainEqual({ serverId, channelId: smallId })
+    expect(calls.qchatHistoryFetched).toEqual([])
+
+    expect(await api.unlockSmall(previewSecret)).toEqual({ ok: true, localPreview: true })
+
+    expect(calls.answerChecks).toEqual([])
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallPreviewMode.value).toBe(true)
+    expect(api.chatStatus.value).toBe('ready')
+    expect(digest()).toEqual([
+      ['甲', '未答题也能看的旧消息', 1728000001000],
+      ['甲', '未答题也能看的新消息', 1728000002000],
+    ])
+    expect(calls.qchatEntered).toContainEqual({ serverId, channelId: smallId })
+    expect(calls.qchatHistoryFetched).toEqual([
+      { serverId, channelId: smallId, before: null, limit: 100 },
+    ])
+    // 小房间的 HTTP 消息接口（会被服务端按门禁 403）一次也没打
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+  })
+
+  it('云信 QChat 历史读取失败：如实落到错误态，仍保留暗号门禁且不回落 HTTP', async () => {
+    const { api, calls } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      roomPages: {
+        'ch-10001': { 0: { nextTime: 0, messages: [roomMsg('a', 100, '大房间留言')] } },
+      },
+    })
+    vi.mocked(window.mainAPI.pocketGetRoomQChatHistory).mockRejectedValueOnce(new Error('云信拒绝访问该频道'))
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+
+    await api.setViewMode('small')
+
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(calls.qchatHistoryFetched).toEqual([])
+    expect(await api.unlockSmall(previewSecret)).toEqual({ ok: true, localPreview: true })
+
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallPreviewMode.value).toBe(true)
+    expect(api.messages.value).toEqual([])
+    expect(api.chatStatus.value).toBe('error')
+    expect(api.chatStatusText.value).toBe('云信拒绝访问该频道')
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001'])
+  })
+
+  it('只读预览沿用消息范围筛选，切到全部消息后能看粉丝发言且仍不走 HTTP', async () => {
+    const { api, calls, digest } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      qchatHistoryPages: {
+        [smallId]: {
+          latest: {
+            nextCursor: null,
+            messages: [
+              qchatMsg({
+                serverId,
+                channelId: smallId,
+                msgIdClient: 'fan-1',
+                msgIdServer: 'server-fan-1',
+                time: 1728000002,
+                body: '粉丝也能看到的历史',
+                ext: extOf(10002, '乙'),
+              }),
+              previewMessage('host-1', 1728000001, '只看房主时的历史'),
+            ],
+          },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect(api.messages.value).toEqual([])
+    await api.unlockSmall(previewSecret)
+    expect(digest()).toEqual([['甲', '只看房主时的历史', 1728000001000]])
+
+    api.messageScope.value = 'all'
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(digest()).toEqual([
+      ['甲', '只看房主时的历史', 1728000001000],
+      ['乙', '粉丝也能看到的历史', 1728000002000],
+    ])
+    expect(calls.qchatHistoryFetched).toHaveLength(2)
+    expect(calls.messageFetched.filter(item => item.channelId === smallId)).toEqual([])
+  })
+
+  it('预览只读：实时推送、发言、回复、删除都不放行；答题后恢复普通消息链路', async () => {
+    const { api, calls, digest, emitRoomBatch } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      roomAnswers: { [smallId]: 'open-sesame' },
+      roomPages: {
+        'ch-10001': { 0: { nextTime: 0, messages: [roomMsg('a', 100, '大房间留言')] } },
+        [smallId]: { 0: { nextTime: 0, messages: [roomMsg('s', 300, '答题后的小房间消息')] } },
+      },
+      qchatHistoryPages: {
+        [smallId]: {
+          latest: { nextCursor: null, messages: [previewMessage('h1', 1728000002, '历史预览消息')] },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    await api.unlockSmall(previewSecret)
+    const preview = api.messages.value[0]
+    const enter = vi.mocked(window.mainAPI.pocketRoomQChatEnter)
+    expect(enter.mock.calls.at(-1)?.[4]).toBe(true)
+
+    expect(api.canReplyMessage(preview)).toBe(false)
+    expect(api.canDeleteMessage(preview)).toBe(false)
+    expect(await api.sendMessage('未验证不应发出')).toEqual({
+      ok: false,
+      message: '通过小房间入房验证后才能发言',
+    })
+    emitRoomBatch({
+      kind: 'message',
+      message: previewMessage('live-before', 1728000003, '验证前的实时推送'),
+    })
+    expect(digest()).toEqual([['甲', '历史预览消息', 1728000002000]])
+
+    expect(calls.answerChecks).toEqual([])
+    expect((await api.unlockSmall('open-sesame')).ok).toBe(true)
+    expect(calls.answerChecks.map(item => item.answer)).toEqual(['open-sesame'])
+    expect(api.smallLocked.value).toBe(false)
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(digest()).toEqual([['粉丝甲', '答题后的小房间消息', 300]])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(enter.mock.calls.at(-1)?.[4]).toBe(false)
+    expect(calls.messageFetched.some(item => item.channelId === smallId)).toBe(true)
+
+    emitRoomBatch({
+      kind: 'message',
+      message: previewMessage('live-after', 1728000004, '验证后的实时推送'),
+    })
+    expect(digest()).toEqual([
+      ['粉丝甲', '答题后的小房间消息', 300],
+      ['甲', '验证后的实时推送', 1728000004000],
+    ])
+  })
+
+  it('历史分页：上翻把 QChat 游标原样带回，旧消息 prepend 且到最后一页即停', async () => {
+    const { api, calls, digest } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      qchatHistoryPages: {
+        [smallId]: {
+          'latest': {
+            nextCursor: { time: 1728000001, excludeMsgId: 'server-h2' },
+            messages: [previewMessage('h1', 1728000002, '新一页')],
+          },
+          '1728000001:server-h2': {
+            nextCursor: null,
+            messages: [previewMessage('h2', 1728000000, '更早一页')],
+          },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    await api.unlockSmall(previewSecret)
+    expect(api.historyExhausted.value).toBe(false)
+
+    await api.loadMoreHistory()
+
+    expect(calls.qchatHistoryFetched).toEqual([
+      { serverId, channelId: smallId, before: null, limit: 100 },
+      { serverId, channelId: smallId, before: { time: 1728000001, excludeMsgId: 'server-h2' }, limit: 100 },
+    ])
+    expect(digest()).toEqual([
+      ['甲', '更早一页', 1728000000000],
+      ['甲', '新一页', 1728000002000],
+    ])
+    expect(api.historyExhausted.value).toBe(true)
+  })
+
+  it('秘钥只对暗号门槛生效：鸡腿等无输入框门禁保持原提示，不进入预览', async () => {
+    const { api, calls } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomGates: {
+        [smallId]: { kind: 'chicken-leg', status: 2002, message: '最近30天内赠送过鸡腿礼物可访问频道' },
+      },
+      qchatHistoryPages: {
+        [smallId]: {
+          latest: { nextCursor: null, messages: [previewMessage('h1', 1728000002, '不应出现的预览')] },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+
+    await api.setViewMode('small')
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallGateNotice.value?.kind).toBe('chicken-leg')
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(await api.unlockSmall(previewSecret)).toMatchObject({ ok: false })
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(calls.qchatHistoryFetched).toEqual([])
+  })
+
+  it('同一账号槽位切换关联用户时清空预览，不能沿用前一个用户的授权', async () => {
+    const { api, calls } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+    })
+    authMock.state.value = { ...authMock.state.value, accountId: 'shared' }
+    await vi.advanceTimersByTimeAsync(0)
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    await api.unlockSmall(previewSecret)
+    expect(api.smallPreviewMode.value).toBe(true)
+    const beforeSwitch = calls.qchatHistoryFetched.length
+
+    authMock.state.value = { ...authMock.state.value, userId: '998' }
+    await vi.advanceTimersByTimeAsync(0)
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect(api.smallLocked.value).toBe(true)
+    expect(api.smallPreviewMode.value).toBe(false)
+    expect(api.messages.value).toEqual([])
+    expect(calls.qchatHistoryFetched).toHaveLength(beforeSwitch)
+  })
+
+  it('秘钥授权按当前口袋账号本机持久化：同一账号重建实例会自动进入预览', async () => {
+    const { api, calls, newInstance } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: smallId } },
+      roomQuestions: { [smallId]: { questionId: 'q1', question: '暗号是什么？' } },
+      qchatHistoryPages: {
+        [smallId]: {
+          latest: { nextCursor: null, messages: [previewMessage('h1', 1728000002, '持久化后的历史预览')] },
+        },
+      },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.setViewMode('small')
+    expect(api.smallPreviewMode.value).toBe(false)
+
+    expect(await api.unlockSmall(previewSecret)).toEqual({ ok: true, localPreview: true })
+    expect(api.smallPreviewMode.value).toBe(true)
+    expect(calls.answerChecks).toEqual([])
+
+    const fresh = newInstance()
+    await fresh.load()
+    await fresh.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    await fresh.setViewMode('small')
+
+    expect(fresh.smallLocked.value).toBe(true)
+    expect(fresh.smallPreviewMode.value).toBe(true)
+    expect(fresh.messages.value.map(item => item.text)).toEqual(['持久化后的历史预览'])
+    // 已启用后再次输入本地秘钥，也不能当成暗号发给服务端。
+    await fresh.unlockSmall(previewSecret)
+    expect(calls.answerChecks).toEqual([])
+  })
+})
+
+describe('small-room-history-preview / 本地秘钥授权', () => {
+  it('关联用户、账号槽位分别隔离，缺少用户标识时不使用槽位或脱敏手机号兜底', () => {
+    const account = { accountId: 'acc-1', userId: '10001', mobileMasked: '139****1234' }
+    const key = smallRoomHistoryPreviewAccountKey(account)
+    expect(key).toBeTruthy()
+    expect(smallRoomHistoryPreviewAccountKey({ ...account, userId: '10002' })).not.toBe(key)
+    expect(smallRoomHistoryPreviewAccountKey({ ...account, accountId: 'acc-2' })).not.toBe(key)
+    expect(smallRoomHistoryPreviewAccountKey({ userId: '10001' })).toBeTruthy()
+    expect(smallRoomHistoryPreviewAccountKey({ ...account, userId: ' ' })).toBe('')
+    expect(smallRoomHistoryPreviewAccountKey({})).toBe('')
+  })
+
+  it('旧版授权无法确定实际用户，升级后不继承', () => {
+    storage.set('rooms:small-history-preview-accounts:v1', JSON.stringify(['account:acc-1', 'user:10001']))
+    expect(hasSmallRoomHistoryPreview(smallRoomHistoryPreviewAccountKey({ accountId: 'acc-1', userId: '10001' }))).toBe(false)
+  })
+
+  it('只认精确的约定秘钥（首尾空白忽略）', () => {
+    expect(isSmallRoomHistoryPreviewSecret('18951002')).toBe(true)
+    expect(isSmallRoomHistoryPreviewSecret('  18951002\n')).toBe(true)
+    expect(isSmallRoomHistoryPreviewSecret('1895100')).toBe(false)
+    expect(isSmallRoomHistoryPreviewSecret('189510020')).toBe(false)
+    expect(isSmallRoomHistoryPreviewSecret('')).toBe(false)
+  })
+
+  it('授权按账号分别记忆在本机，重启后仍可读；脏数据按未授权处理', () => {
+    const key = smallRoomHistoryPreviewAccountKey({ accountId: 'acc-1', userId: '10001' })
+    expect(hasSmallRoomHistoryPreview(key)).toBe(false)
+    grantSmallRoomHistoryPreview(key)
+    grantSmallRoomHistoryPreview(key)
+
+    expect(hasSmallRoomHistoryPreview(key)).toBe(true)
+    expect(hasSmallRoomHistoryPreview(smallRoomHistoryPreviewAccountKey({ accountId: 'acc-1', userId: '10002' }))).toBe(false)
+    expect(JSON.parse(storage.get(SMALL_ROOM_HISTORY_PREVIEW_STORAGE_KEY) || '[]')).toEqual([key])
+
+    storage.set(SMALL_ROOM_HISTORY_PREVIEW_STORAGE_KEY, '{坏数据')
+    expect(hasSmallRoomHistoryPreview(key)).toBe(false)
   })
 })
 
@@ -2891,7 +3536,7 @@ describe('use-pocket-rooms / 房间发言（QChat 发送与删除）', () => {
 
     expect(await api.sendMessage('我发的消息')).toEqual({ ok: true })
     expect(vi.mocked(window.mainAPI.pocketRoomQChatEnter).mock.calls.at(-1))
-      .toEqual(['srv-10001', 'ch-10001', true, false])
+      .toEqual(['srv-10001', 'ch-10001', true, false, false])
     expect(calls.qchatEntered.filter(item => item.channelId === 'ch-10001')).toHaveLength(2)
     expect(api.qchatStatus.value).toBe('connected')
     expect(api.qchatHint.value).toBe('')
@@ -3276,12 +3921,12 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
     await api.selectRoom(10001)
     await vi.advanceTimersByTimeAsync(0)
     expect(vi.mocked(window.mainAPI.pocketRoomQChatEnter).mock.calls.at(-1))
-      .toEqual(['srv-10001', 'ch-10001', false, false])
+      .toEqual(['srv-10001', 'ch-10001', false, false, false])
 
     await api.selectRoom(10002)
     await vi.advanceTimersByTimeAsync(0)
     expect(vi.mocked(window.mainAPI.pocketRoomQChatEnter).mock.calls.at(-1))
-      .toEqual(['srv-10002', 'ch-10002', false, true])
+      .toEqual(['srv-10002', 'ch-10002', false, true, false])
   })
 
   it('订阅身份：临时房间走访客优先，自动强制重连时保持该身份', async () => {
@@ -3300,8 +3945,8 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
 
     const calls = vi.mocked(window.mainAPI.pocketRoomQChatEnter).mock.calls
     expect(calls).toHaveLength(2)
-    expect(calls[0]).toEqual(['srv-10002', 'ch-10002', false, true])
-    expect(calls[1]).toEqual(['srv-10002', 'ch-10002', true, true])
+    expect(calls[0]).toEqual(['srv-10002', 'ch-10002', false, true, false])
+    expect(calls[1]).toEqual(['srv-10002', 'ch-10002', true, true, false])
     expect(api.qchatStatus.value).toBe('connected')
   })
 
@@ -3321,7 +3966,7 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
   })
 
   it('切房订阅未完成时不沿用旧房 connected，发送在本地被拦下', async () => {
-    const { api } = await setup(syncFixture())
+    const { api, emitRoomBatch } = await setup(syncFixture())
     await api.load()
     await api.selectRoom(10001)
     await vi.advanceTimersByTimeAsync(0)
@@ -3333,6 +3978,8 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
     }))
     await api.selectRoom(10002)
     await vi.advanceTimersByTimeAsync(0)
+    // 先收到的是连接状态，未确认当前频道的订阅。
+    emitRoomBatch({ kind: 'status', status: 'connected' })
     expect(api.qchatStatus.value).toBe('connecting')
 
     expect(await api.sendMessage('提前发送')).toEqual({ ok: false, message: '房间正在连接，请稍候' })
@@ -3358,7 +4005,7 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
     await expect(api.retryQChatConnection()).resolves.toBe(true)
     expect(api.qchatStatus.value).toBe('connected')
     expect(vi.mocked(window.mainAPI.pocketRoomQChatEnter).mock.calls.at(-1))
-      .toEqual(['srv-10001', 'ch-10001', true, false])
+      .toEqual(['srv-10001', 'ch-10001', true, false, false])
 
     // 旧的在途 enter 晚到失败：代数已变，不得把新连接状态改回 disconnected
     releaseStuck({ ok: false, message: '旧请求失败' })
@@ -3389,6 +4036,30 @@ describe('use-pocket-rooms / QChat 订阅同步', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     expect(calls.qchatLeft.filter(item => item.channelId === 'ch-10001')).toHaveLength(leftBefore + 1)
+    expect(api.qchatStatus.value).toBe('connected')
+  })
+
+  it('手动重连期间切房再切回，旧重连成功不能退订当前频道', async () => {
+    const { api, calls, emitRoomBatch } = await setup(syncFixture())
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    emitRoomBatch({ kind: 'status', status: 'disconnected' })
+
+    const pending = Promise.withResolvers<{ ok: boolean }>()
+    vi.mocked(window.mainAPI.pocketRoomQChatEnter).mockReturnValueOnce(pending.promise)
+    const retry = api.retryQChatConnection()
+    await api.selectRoom(10002)
+    await vi.advanceTimersByTimeAsync(0)
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls.qchatEntered.at(-1)?.channelId).toBe('ch-10001')
+    expect(api.qchatStatus.value).toBe('connected')
+
+    const leftBefore = calls.qchatLeft.length
+    pending.resolve({ ok: true })
+    await expect(retry).resolves.toBe(false)
+    expect(calls.qchatLeft).toHaveLength(leftBefore)
     expect(api.qchatStatus.value).toBe('connected')
   })
 })
@@ -3571,6 +4242,33 @@ describe('use-pocket-rooms / 关闭房间的判定与轮询', () => {
     expect(calls.messageFetched.length).toBe(before + 1)
   })
 
+  it('推送中断只影响当前频道：先复核权限，补拉成功后恢复 30s 节奏', async () => {
+    const channelId = 'ch-10001'
+    const { api, calls, emitRoomBatch } = await setup({
+      pocketIds: [10001],
+      roomPermissions: { [channelId]: { ...openPermission, channelId } },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(6000)
+    const before = calls.messageFetched.length
+    const gap = { kind: 'sync-needed', serverId: 'srv-10001', channelId } as const
+    emitRoomBatch({ ...gap, channelId: 'other' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(calls.messageFetched).toHaveLength(before)
+    vi.mocked(window.mainAPI.pocketGetRoomPermissions).mockRejectedValueOnce(new Error('请求超时'))
+    emitRoomBatch(gap)
+    emitRoomBatch(gap)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(calls.messageFetched).toHaveLength(before)
+    expect(api.roomSyncPending.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(calls.messageFetched).toHaveLength(before + 1)
+    expect(api.roomSyncPending.value).toBe(false)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(calls.messageFetched).toHaveLength(before + 1)
+  })
+
   it('兜底轮询失败不占用降频窗口：下一个 tick 立即重试', async () => {
     const { api, calls } = await setup({
       pocketIds: [10001],
@@ -3614,7 +4312,10 @@ describe('use-pocket-rooms / 关闭房间的判定与轮询', () => {
     expect(calls.messageFetched.length).toBe(before + 1)
   })
 
-  it('qChat 重连恢复 connected：立即补拉一次，不等 30s', async () => {
+  it.each([
+    { scenario: '断线重连', statuses: ['disconnected'] },
+    { scenario: '另一窗口重建共享连接', statuses: ['disconnected', 'reconnecting', 'connecting'] },
+  ] as const)('$scenario 后已订阅窗口恢复并立即补拉', async ({ statuses }) => {
     const { api, calls, emitRoomBatch } = await setup({
       pocketIds: [10001],
       roomPermissions: { 'ch-10001': openPermission },
@@ -3625,9 +4326,11 @@ describe('use-pocket-rooms / 关闭房间的判定与轮询', () => {
     expect(api.qchatStatus.value).toBe('connected')
     const before = calls.messageFetched.length
 
-    emitRoomBatch({ kind: 'status', status: 'disconnected' })
+    for (const status of statuses)
+      emitRoomBatch({ kind: 'status', status })
     emitRoomBatch({ kind: 'status', status: 'connected' })
     await vi.advanceTimersByTimeAsync(0)
+    expect(api.qchatStatus.value).toBe('connected')
     expect(calls.messageFetched.length).toBe(before + 1)
   })
 
@@ -4228,6 +4931,43 @@ describe('use-pocket-rooms / 同房重选的小房间校正门槛', () => {
     // 门槛内的重复点击不再发起任何枚举请求
     expect(calls.smallChannelRefreshed.length).toBe(before + 1)
     expect(calls.smallChannelRefreshed.at(-1)).toEqual({ userId: 10001, force: true })
+  })
+
+  it('快速重选不会用旧缓存取消进行中的频道校正', async () => {
+    const serverId = 'srv-10001'
+    const { api } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId, channelId: 'old' } },
+    })
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    const next = Promise.withResolvers<PocketRoomChannel>()
+    vi.mocked(window.mainAPI.pocketRefreshSmallChannel).mockReturnValueOnce(next.promise)
+    await api.selectRoom(10001)
+    await api.selectRoom(10001)
+    next.resolve({ serverId, channelId: 'new' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.smallChannel.value?.channelId).toBe('new')
+  })
+
+  it('等待门禁时再次点选同一成员，普通进房只执行一次', async () => {
+    const { api, calls } = await setup({
+      pocketIds: [10001],
+      smallChannels: { 10001: { serverId: 'srv-10001', channelId: 'small' } },
+    })
+    const gate = Promise.withResolvers<null>()
+    vi.mocked(window.mainAPI.pocketGetRoomGate).mockReturnValueOnce(gate.promise)
+    await api.load()
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    const entering = api.setViewMode('small')
+    await api.selectRoom(10001)
+    await vi.advanceTimersByTimeAsync(0)
+    gate.resolve(null)
+    await entering
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls.messageFetched.map(item => item.channelId)).toEqual(['ch-10001', 'small'])
   })
 
   it('同房重选超过 60s：再次强制校正（能拿到房主新换的小房间）', async () => {

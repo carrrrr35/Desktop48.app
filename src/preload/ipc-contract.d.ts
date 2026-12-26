@@ -586,6 +586,7 @@ export type PocketRoomQChatStatus = 'connecting' | 'connected' | 'reconnecting' 
 /** 房间 QChat 事件批次（对端：pocket-room-qchat.ts，发给订阅了该账号房间会话的窗口） */
 export type PocketRoomBatch
   = | { kind: 'status', status: PocketRoomQChatStatus, message?: string }
+    | { kind: 'sync-needed', serverId: string, channelId: string }
     | { kind: 'message', message: PocketRoomQChatMessage }
 
 /** 回复态入参：被回复消息的摘要（msgIdClient 必填，服务端据此关联原消息） */
@@ -600,6 +601,18 @@ export interface PocketRoomReplyTarget {
 export interface PocketRoomQChatEnterResult {
   ok: boolean
   message?: string
+}
+
+/** QChat 历史分页游标：取比 time 更早的消息，并排除该时刻已经拿到的那一条（原样透传协议值） */
+export interface PocketRoomQChatHistoryCursor {
+  time: number
+  excludeMsgId: string
+}
+
+/** QChat 24/16 历史回包页；nextCursor=null 表示没有更早一页 */
+export interface PocketRoomQChatHistoryPage {
+  messages: PocketRoomQChatMessage[]
+  nextCursor: PocketRoomQChatHistoryCursor | null
 }
 
 /** 发送结果：ACK 的 msgIdServer / time（秒/毫秒未归一）与回显；渲染层与推送、HTTP 回包按 msgIdClient 三源去重 */
@@ -910,9 +923,15 @@ interface StaticIpcInvokeMap {
    * 进入房间频道的 QChat 连接（订阅实时消息）；同一账号多频道复用一条连接，最后一个订阅者离开即断开。
    * forceReconnect=true 时先销毁该账号旧会话再重建（用于连接卡死/半开时恢复）。
    * preferVisitor=true 时优先访客订阅（25/9），用于本地关注 / 临时房间（服务端非好友）。
+   * readOnly=true 只收连接状态，禁止实时消息和写操作。普通订阅仍需主进程核对房间权限。
    */
-  pocketRoomQChatEnter: InvokeSpec<[serverId: string, channelId: string, forceReconnect?: boolean, preferVisitor?: boolean], PocketRoomQChatEnterResult>
+  pocketRoomQChatEnter: InvokeSpec<[serverId: string, channelId: string, forceReconnect?: boolean, preferVisitor?: boolean, readOnly?: boolean], PocketRoomQChatEnterResult>
   pocketRoomQChatLeave: InvokeSpec<[serverId: string, channelId: string], void>
+  /**
+   * 读取当前窗口已订阅频道的一页 QChat 历史（24/16）：before 为空读最新一页，否则把游标原样带回读更早消息。
+   * 仅用于门禁未通过时的小房间只读预览；未订阅 / 连接断开 / 回包串房一律 reject。
+   */
+  pocketGetRoomQChatHistory: InvokeSpec<[serverId: string, channelId: string, before?: PocketRoomQChatHistoryCursor | null, limit?: number], PocketRoomQChatHistoryPage>
   /** 在房间频道发言（QChat 24/10）；reply 非空为回复某条消息。未连接 / 冷却中 / 目标频道未订阅均 reject */
   pocketSendRoomMessage: InvokeSpec<[serverId: string, channelId: string, text: string, reply?: PocketRoomReplyTarget], PocketRoomSendResult>
   /** 删除自己发的房间消息（HTTP im/api/v1/team/msg/delete；服务端按 accId 校验） */

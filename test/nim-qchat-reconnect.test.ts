@@ -59,6 +59,9 @@ class FakeSession implements NimSession {
   /** 为 true 时：第一次访客进入 server 25/10 抛出超时（code 0），用来验证自动重发一次 */
   visitorEnterTimeoutOnce = false
   requests: Array<{ serviceId: number, commandId: number }> = []
+  requestBodies: Array<{ serviceId: number, commandId: number, body: Buffer }> = []
+  /** 24/16 历史查询回包（测试按需注入） */
+  historyBody: Buffer = Buffer.alloc(0)
   sent: Array<{ serviceId: number, commandId: number, body: Buffer }> = []
 
   constructor(private options: SessionOptions, private events: string[]) {}
@@ -69,8 +72,9 @@ class FakeSession implements NimSession {
     this.connected = true
   }
 
-  async request(serviceId: number, commandId: number, _body: Buffer, _failureMessage: string): Promise<WirePacket> {
+  async request(serviceId: number, commandId: number, body: Buffer, _failureMessage: string): Promise<WirePacket> {
     this.requests.push({ serviceId, commandId })
+    this.requestBodies.push({ serviceId, commandId, body })
     this.events.push(`request:${serviceId}/${commandId}`)
     if (failSubscriptions && ((serviceId === 24 && commandId === 15) || (serviceId === 25 && commandId === 9))) {
       const error = new Error('订阅房间频道失败（403）') as Error & { code?: number }
@@ -118,6 +122,8 @@ class FakeSession implements NimSession {
     }
     if (serviceId === ADDRESS_REQUEST.serviceId && commandId === ADDRESS_REQUEST.commandId)
       return packet(serviceId, commandId, stringArrayBody(['127.0.0.1:9939']))
+    if (serviceId === 24 && commandId === 16)
+      return packet(serviceId, commandId, this.historyBody)
     return packet(serviceId, commandId)
   }
 
@@ -177,6 +183,19 @@ function createClient(): NimQChatClient {
 }
 
 describe('nim-qchat / 断线重连', () => {
+  it('断线后旧连接的订阅立即作废，恢复失败不能沿用旧确认', async () => {
+    const client = createClient()
+    await client.connect()
+    await client.subscribeChannel('1001', '2002')
+    expect(client.confirmedConnection('1001', '2002')).toBeDefined()
+    sessions[1].simulateClose()
+    expect(client.confirmedConnection('1001', '2002')).toBeUndefined()
+    vi.spyOn(client, 'subscribeChannel').mockRejectedValueOnce(new Error('订阅被拒'))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(client.connected).toBe(false)
+    expect(client.confirmedConnection('1001', '2002')).toBeUndefined()
+  })
+
   it('重连后先恢复订阅再广播 connected（订阅不被 disconnected 状态拦下）', async () => {
     const client = createClient()
     await client.connect()
@@ -406,5 +425,57 @@ describe('nim-qchat / 销毁竞态', () => {
     expect(client.connected).toBe(false)
     expect(events).not.toContain('connected')
     expect(sessions.every(session => session.destroyed)).toBe(true)
+  })
+})
+
+describe('nim-qchat / 历史读取（24/16）', () => {
+  it('已连接客户端发 24/16，逐条解码并校验频道归属', async () => {
+    const client = createClient()
+    await client.connect()
+    const props = encodeProperties({
+      1: '1001',
+      2: '2002',
+      6: '成员甲',
+      7: 1728000009,
+      10: '历史正文',
+      13: 'client-1',
+      14: '9001',
+    })
+    sessions[1].historyBody = Buffer.concat([encodeVarint(1), props])
+
+    const rows = await client.getHistoryMessages({
+      serverId: '1001',
+      channelId: '2002',
+      endTime: 1728000010000,
+      limit: 100,
+    })
+
+    expect(sessions[1].requestBodies).toContainEqual(expect.objectContaining({ serviceId: 24, commandId: 16 }))
+    const query = sessions[1].requestBodies.find(item => item.serviceId === 24 && item.commandId === 16)!.body
+    expect(query.includes(Buffer.from('1001'))).toBe(true)
+    expect(query.includes(Buffer.from('2002'))).toBe(true)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      serverId: '1001',
+      channelId: '2002',
+      fromNick: '成员甲',
+      body: '历史正文',
+      msgIdServer: '9001',
+    })
+
+    // 回包频道与请求不一致：直接拒绝，绝不混进当前房间
+    const wrong = encodeProperties({ 1: '9999', 2: '2002', 10: '别房消息' })
+    sessions[1].historyBody = Buffer.concat([encodeVarint(1), wrong])
+    await expect(client.getHistoryMessages({ serverId: '1001', channelId: '2002' })).rejects.toThrow('历史消息与当前频道不一致')
+  })
+
+  it('历史查询参数非法时在发包前拒绝', async () => {
+    const client = createClient()
+    await client.connect()
+
+    await expect(client.getHistoryMessages({ serverId: 'bad', channelId: '2002' })).rejects.toThrow('缺少有效的云信历史房间 ID')
+    await expect(client.getHistoryMessages({ serverId: '1001', channelId: '2002', limit: 101 })).rejects.toThrow('云信历史消息条数无效')
+    await expect(client.getHistoryMessages({ serverId: '1001', channelId: '2002', excludeMsgId: 'abc' })).rejects.toThrow('云信历史消息游标无效')
+    expect(sessions[1].requests.some(item => item.commandId === 16)).toBe(false)
   })
 })

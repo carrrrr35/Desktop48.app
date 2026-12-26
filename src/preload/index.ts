@@ -3,7 +3,7 @@ import type { AppConfig, ConfigKey, FloatTopmost } from '@common/app-config'
 import type { FeedbackInput } from '@common/feedback'
 import type { PocketAccountEntry } from '@common/pocket-accounts'
 import type { PocketChatroomDevSession, PocketDanmakuCaptureDevState, PocketDanmakuDevInjectResult } from '@common/pocket-danmaku-dev'
-import type { DanmakuBatch, FfmpegDownloadProgress, FloatPlayerKind, FloatPlayerPayload, IpcEventArgs, IpcEventChannel, IpcInvokeArgs, IpcInvokeChannel, IpcInvokeReturn, mainAPI, MemberDataContent, MemberFlagKind, MemberTeamPromotion, NetRequestOptions, PocketAuthState, PocketDanmakuBatch, PocketFanpaiCost, PocketFanpaiQuestionInput, PocketRoomBatch, PocketRoomReplyTarget, PocketUnreadBatch, RoomAlbumDownloadProgress, RoomAlbumDownloadSource, TaskSnapshot, UpdaterState } from './ipc-contract'
+import type { DanmakuBatch, FfmpegDownloadProgress, FloatPlayerKind, FloatPlayerPayload, IpcEventArgs, IpcEventChannel, IpcInvokeArgs, IpcInvokeChannel, IpcInvokeReturn, mainAPI, MemberDataContent, MemberFlagKind, MemberTeamPromotion, NetRequestOptions, PocketAuthState, PocketDanmakuBatch, PocketFanpaiCost, PocketFanpaiQuestionInput, PocketRoomBatch, PocketRoomQChatHistoryCursor, PocketRoomReplyTarget, PocketUnreadBatch, RoomAlbumDownloadProgress, RoomAlbumDownloadSource, TaskSnapshot, UpdaterState } from './ipc-contract'
 import { describeUncloneableIpcArgs } from '@common/ipc-clone-guard'
 import { contextBridge, ipcRenderer } from 'electron'
 
@@ -269,9 +269,11 @@ const api = {
     onIpc('pocketAccountsChanged', callback),
 
   // 房间消息发送（QChat 圈组长连接）：对端 main/pocket48/pocket-room-qchat.ts
-  pocketRoomQChatEnter: (serverId: string, channelId: string, forceReconnect = false, preferVisitor = false) =>
-    invokeIpc('pocketRoomQChatEnter', serverId, channelId, forceReconnect, preferVisitor),
+  pocketRoomQChatEnter: (serverId: string, channelId: string, forceReconnect = false, preferVisitor = false, readOnly = false) =>
+    invokeIpc('pocketRoomQChatEnter', serverId, channelId, forceReconnect, preferVisitor, readOnly),
   pocketRoomQChatLeave: (serverId: string, channelId: string) => invokeIpc('pocketRoomQChatLeave', serverId, channelId),
+  pocketGetRoomQChatHistory: (serverId: string, channelId: string, before: PocketRoomQChatHistoryCursor | null = null, limit = 100) =>
+    invokeIpc('pocketGetRoomQChatHistory', serverId, channelId, before, limit),
   pocketSendRoomMessage: (serverId: string, channelId: string, text: string, reply?: PocketRoomReplyTarget) =>
     invokeIpc('pocketSendRoomMessage', serverId, channelId, text, reply),
   pocketDeleteRoomMessage: (channelId: string, msgIdClient: string, msgTime: number) =>

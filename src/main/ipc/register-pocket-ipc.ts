@@ -1,7 +1,7 @@
 /**
  * 口袋48账号 IPC 通道注册：只接线，登录/凭证逻辑归 main/pocket48/pocket-auth.ts。
  */
-import type { PocketRoomReplyTarget } from '@preload/ipc-contract'
+import type { PocketRoomQChatHistoryCursor, PocketRoomReplyTarget } from '@preload/ipc-contract'
 import type { IpcMainInvokeEvent } from 'electron'
 import { BrowserWindow } from 'electron'
 import { pocketAccountKey } from '../../common/pocket-accounts'
@@ -13,8 +13,10 @@ import {
   resetPocketDanmakuSessions,
 } from '../pocket48/pocket-danmaku'
 import {
+  assertRoomWriteAllowed,
   handleRoomQChatEnter,
   handleRoomQChatLeave,
+  readRoomQChatHistory,
   resetRoomQChatSessions,
   sendRoomMessage,
 } from '../pocket48/pocket-room-qchat'
@@ -164,7 +166,10 @@ export function registerPocketIPC(): void {
   handleTraced('pocketSendLiveGift', (_event, order) => pocketAuth.sendLiveGift(order))
   handleTraced('pocketGetRoomGifts', (_event, channelId) => pocketAuth.getRoomGifts(channelId))
   handleTraced('pocketGetRoomGiftQuantities', (_event, giftId) => pocketAuth.getRoomGiftQuantities(giftId))
-  handleTraced('pocketSendRoomGift', (_event, order) => pocketAuth.sendRoomGift(order))
+  handleTraced('pocketSendRoomGift', (event, order) => {
+    assertRoomWriteAllowed(event.sender, order.channelId)
+    return pocketAuth.sendRoomGift(order)
+  })
   handleTraced('pocketCheckGiftConsumeReminder', (_event, account) => pocketAuth.getGiftConsumeReminder(account))
   handleTraced('pocketRememberGiftConsumeReminder', (_event, account) => pocketAuth.rememberGiftConsumeReminder(account))
   handleTraced('pocketGetLiveGiftReview', (_event, account) => pocketAuth.getLiveGiftReview(account))
@@ -266,23 +271,33 @@ export function registerPocketIPC(): void {
     pocketAuth.checkRoomAnswer(channelId, questionId, answer))
   // 房间消息发送（QChat 长连接，见 pocket-room-qchat.ts）：进房订阅 / 离房退订 / 发言 /
   // 删自己消息；删除走 HTTP，其余走 QChat 24/10
-  handleTraced('pocketRoomQChatEnter', (event: IpcMainInvokeEvent, serverId: string, channelId: string, forceReconnect = false, preferVisitor = false) =>
-    handleRoomQChatEnter(serverId, channelId, event.sender, forceReconnect, preferVisitor))
+  handleTraced('pocketRoomQChatEnter', (event: IpcMainInvokeEvent, serverId: string, channelId: string, forceReconnect = false, preferVisitor = false, readOnly = false) =>
+    handleRoomQChatEnter(serverId, channelId, event.sender, forceReconnect, preferVisitor, readOnly))
   handleTraced('pocketRoomQChatLeave', (event: IpcMainInvokeEvent, serverId: string, channelId: string) =>
     handleRoomQChatLeave(serverId, channelId, event.sender))
+  handleTraced('pocketGetRoomQChatHistory', (event: IpcMainInvokeEvent, serverId: string, channelId: string, before?: PocketRoomQChatHistoryCursor | null, limit = 100) =>
+    readRoomQChatHistory(serverId, channelId, event.sender, before ?? null, limit))
   handleTraced('pocketSendRoomMessage', (
-    _event: IpcMainInvokeEvent,
+    event: IpcMainInvokeEvent,
     serverId: string,
     channelId: string,
     text: string,
     reply?: PocketRoomReplyTarget,
-  ) => sendRoomMessage(serverId, channelId, text, reply))
-  handleTraced('pocketDeleteRoomMessage', (
-    _event: IpcMainInvokeEvent,
+  ) => sendRoomMessage(serverId, channelId, event.sender, text, reply))
+  handleTraced('pocketDeleteRoomMessage', async (
+    event: IpcMainInvokeEvent,
     channelId: string,
     msgIdClient: string,
     msgTime: number,
-  ) => pocketAuth.deleteRoomMessage(channelId, msgIdClient, msgTime))
+  ) => {
+    assertRoomWriteAllowed(event.sender, channelId)
+    const generation = pocketAuth.getSessionGeneration()
+    const permission = await pocketAuth.getRoomPermissions(channelId)
+    if (permission?.channelId !== channelId || generation !== pocketAuth.getSessionGeneration())
+      throw new Error('房间访问权限已变更')
+    assertRoomWriteAllowed(event.sender, channelId)
+    return pocketAuth.deleteRoomMessage(channelId, msgIdClient, msgTime)
+  })
   // 标记已读并带回清零前的水位（分割线锚点，见 pocket-unread.markRead）
   handleTraced('pocketMarkRead', (_event: IpcMainInvokeEvent, userId: number, target?: 'room' | 'small') =>
     pocketUnread.markRead(userId, target))

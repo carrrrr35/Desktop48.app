@@ -40,6 +40,7 @@ const CMD_QCHAT_ADDRESS = 1
 const CMD_QCHAT_LOGIN = 2
 const CMD_QCHAT_SEND = 10
 const CMD_QCHAT_MESSAGE = 11
+const CMD_QCHAT_HISTORY = 16
 /** 访客进入/离开 server 25/10 / 25/11、访客订阅 25/9，正式成员订阅 24/15（服务号与指令号都不同） */
 const SERVICE_QCHAT_VISITOR = 25
 const CMD_ENTER_VISITOR = 10
@@ -89,6 +90,17 @@ export interface QChatSendResult {
   msgIdClient: string
   msgIdServer: string
   time: number
+}
+
+/** QChat 频道历史查询（24/16）；时间口径沿用原始协议值，口径由调用方游标原样带回 */
+export interface QChatHistoryQuery {
+  serverId: string
+  channelId: string
+  beginTime?: number
+  endTime?: number
+  excludeMsgId?: string
+  limit?: number
+  reverse?: boolean
 }
 
 export interface NimQChatClientOptions {
@@ -301,6 +313,48 @@ export function normalizeQChatMessage(body: Buffer): QChatRawMessage {
 }
 
 /**
+ * 历史查询属性表：1/2=房间、3/4=起止时刻、5=排除的消息 ID、6=条数、7=是否反向。
+ * 与牙牙消息使用的 QChat `24/16` 查询一致；空字符串由 encodeProperties 丢弃。
+ */
+export function buildQChatHistoryProperties(input: QChatHistoryQuery): Record<number, string | number> {
+  return {
+    1: input.serverId,
+    2: input.channelId,
+    3: input.beginTime ?? 0,
+    4: input.endTime ?? 0,
+    5: input.excludeMsgId ?? '',
+    6: input.limit ?? 100,
+    7: input.reverse ? 1 : 0,
+  }
+}
+
+/**
+ * 解码 QChat 历史回包（24/16）：varint(条数) + N × 属性表。
+ * 每条属性表本身以 varint(属性个数) 开头（与推送 24/11 的属性表同构，不是字节长度前缀），
+ * 直接复用 decodePropertiesAt / normalizeQChatMessage。牙牙消息的 readPropertyList 同此布局。
+ */
+export function decodeQChatHistoryMessages(body: Buffer): QChatRawMessage[] {
+  if (!body.length)
+    return []
+  const count = readVarint(body)
+  if (!count || count.value > 1000)
+    throw new Error('云信历史消息条数无效')
+  const messages: QChatRawMessage[] = []
+  let offset = count.size
+  for (let index = 0; index < count.value; index++) {
+    const start = offset
+    const decoded = decodePropertiesAt(body, start)
+    if (!decoded)
+      throw new Error('云信历史消息属性不完整')
+    if (decoded.properties.size === 0)
+      throw new Error('云信历史消息属性无效')
+    messages.push(normalizeQChatMessage(body.subarray(start, decoded.next)))
+    offset = decoded.next
+  }
+  return messages
+}
+
+/**
  * 订阅回包里的失败频道（按 Pocket48 7.1.44 内嵌 QChat SDK 的真实格式）：
  * - 25/9（访客订阅，qchat/d/c/df）：varint failedCount + failedCount × 属性表 {1: serverId, 2: channelId}
  * - 24/15（成员订阅，qchat/d/c/dg）：varint unreadCount + unreadCount × 未读属性表，
@@ -383,6 +437,7 @@ async function requestNimAddress(appKey: string, account: string, sdkVersion: nu
 // ===== 客户端：两条会话 + 订阅表 + 断线整体重连 =====
 
 interface ChannelSubscription {
+  connection: symbol
   serverId: string
   channelId: string
   visitor: boolean
@@ -394,6 +449,8 @@ export class NimQChatClient {
   private options: NimQChatClientOptions
   private nimSession: NimSession | null = null
   private qchatSession: NimSession | null = null
+  /** 恢复清单会跨连接保留，只有当前连接确认的订阅才可用。 */
+  private connection = Symbol('QChat connection')
   /** 已订阅频道：断线重连后按此表恢复 */
   private subscriptions = new Map<string, ChannelSubscription>()
   /** 当前 QChat 连接上已 25/10 进入访客态的 serverId（连接重建即清空） */
@@ -408,6 +465,11 @@ export class NimQChatClient {
 
   constructor(options: NimQChatClientOptions) {
     this.options = options
+  }
+
+  confirmedConnection(serverId: string, channelId: string): symbol | undefined {
+    const subscription = this.subscriptions.get(channelKey(serverId, channelId))
+    return this.connected && subscription?.connection === this.connection ? this.connection : undefined
   }
 
   /** 建立双会话并恢复订阅；已在连/已连则复用在途 Promise */
@@ -436,11 +498,12 @@ export class NimQChatClient {
     if (!this.connected || !this.qchatSession)
       throw new Error('房间连接已断开')
     const key = channelKey(serverId, channelId)
+    const connection = this.connection
     if (this.subscriptions.size >= CHANNEL_SUBSCRIBE_LIMIT && !this.subscriptions.has(key))
       throw new Error('云信频道订阅数已达上限')
     try {
       await this.requestSubscribe(serverId, channelId, preferVisitor)
-      this.subscriptions.set(key, { serverId, channelId, visitor: preferVisitor })
+      this.subscriptions.set(key, { serverId, channelId, visitor: preferVisitor, connection })
       debug(`[nim-qchat] 订阅成功：${key}（${preferVisitor ? '访客' : '成员'}）`)
       return
     }
@@ -451,7 +514,7 @@ export class NimQChatClient {
     }
     const fallbackVisitor = !preferVisitor
     await this.requestSubscribe(serverId, channelId, fallbackVisitor)
-    this.subscriptions.set(key, { serverId, channelId, visitor: fallbackVisitor })
+    this.subscriptions.set(key, { serverId, channelId, visitor: fallbackVisitor, connection })
     debug(`[nim-qchat] 订阅成功：${key}（${fallbackVisitor ? '访客' : '成员'}）`)
   }
 
@@ -478,6 +541,50 @@ export class NimQChatClient {
     }
     if (shouldLeaveServer && this.visitorServers.has(serverId))
       await this.leaveServerAsVisitor(serverId, session)
+  }
+
+  /**
+   * 读取频道历史消息（24/16）。与发送、实时推送共用当前 QChat 会话；
+   * 回包逐条校验 serverId/channelId，防串房。
+   */
+  async getHistoryMessages(input: QChatHistoryQuery): Promise<QChatRawMessage[]> {
+    if (!this.connected || !this.qchatSession)
+      throw new Error('房间连接已断开')
+    const serverId = String(input.serverId ?? '').trim()
+    const channelId = String(input.channelId ?? '').trim()
+    if (!/^\d{1,32}$/.test(serverId) || !/^\d{1,32}$/.test(channelId))
+      throw new Error('缺少有效的云信历史房间 ID')
+    const beginTime = input.beginTime ?? 0
+    const endTime = input.endTime ?? Date.now()
+    const limit = input.limit ?? 100
+    if (!Number.isSafeInteger(beginTime) || beginTime < 0
+      || !Number.isSafeInteger(endTime) || endTime < 0
+      || (endTime > 0 && beginTime > endTime)) {
+      throw new Error('云信历史消息时间范围无效')
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new Error('云信历史消息条数无效')
+    const excludeMsgId = input.excludeMsgId == null ? '' : String(input.excludeMsgId).trim()
+    if (excludeMsgId && !/^[1-9]\d{0,18}$/.test(excludeMsgId))
+      throw new Error('云信历史消息游标无效')
+    const response = await this.qchatSession.request(
+      SERVICE_QCHAT,
+      CMD_QCHAT_HISTORY,
+      encodeProperties(buildQChatHistoryProperties({
+        serverId,
+        channelId,
+        beginTime,
+        endTime,
+        ...(excludeMsgId ? { excludeMsgId } : {}),
+        limit,
+        reverse: input.reverse === true,
+      })),
+      '读取房间历史消息失败',
+    )
+    const messages = decodeQChatHistoryMessages(response.body)
+    if (messages.some(message => message.serverId !== serverId || message.channelId !== channelId))
+      throw new Error('云信历史消息与当前频道不一致')
+    return messages
   }
 
   /** 发送消息（24/10）；ACK 里带回服务端消息 ID 与时刻 */
@@ -656,6 +763,7 @@ export class NimQChatClient {
 
   /** 静默作废两条会话：不走 onClose，因此不会触发重连（建立失败与显式销毁共用） */
   private destroySessions(): void {
+    this.connection = Symbol('QChat connection')
     this.connected = false
     this.visitorServers.clear()
     this.nimSession?.destroy()

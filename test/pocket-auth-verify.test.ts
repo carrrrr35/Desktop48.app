@@ -1025,6 +1025,43 @@ describe('pocket-auth verifyLogin 实名状态', () => {
 })
 
 describe('pocket-auth room/info 短缓存', () => {
+  it('门禁复查时收回发言或入房权限，立即覆盖原有缓存', async () => {
+    const id = '7992002'
+    env.replies['room/info'] = { body: { success: true, content: { userFunction: { sendText: true } } } }
+    expect((await getRoomPermissions(id))?.sendText).toBe(true)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000)
+    try {
+      env.replies['room/info'] = { body: { success: true, content: { userFunction: { sendText: false } } } }
+      expect(await getRoomGate(id)).toBeNull()
+      expect((await getRoomPermissions(id))?.sendText).toBe(false)
+      clock.mockReturnValue(Date.now() + 6000)
+      env.replies['room/info'] = { body: { success: false, status: 2002, message: '暂不能进入' } }
+      expect(await getRoomGate(id)).toMatchObject({ status: 2002 })
+      await expect(getRoomPermissions(id)).rejects.toThrow('暂不能进入')
+      expect(env.requests.filter(r => r.url.includes('room/info'))).toHaveLength(3)
+    }
+    finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('缓存失效后旧权限回包不得重新写入，新权限也随频道一起失效', async () => {
+    const id = '7992001'
+    function reply(sendText: boolean) {
+      return { body: { success: true, content: { userFunction: { sendText } } } }
+    }
+    env.replies['room/info'] = reply(true)
+    const stale = getRoomPermissions(id)
+    invalidateRoomInfoCache(id)
+    await stale
+    env.replies['room/info'] = reply(false)
+    expect((await getRoomPermissions(id))?.sendText).toBe(false)
+    invalidateRoomInfoCache(id)
+    env.replies['room/info'] = reply(true)
+    expect((await getRoomPermissions(id))?.sendText).toBe(true)
+    expect(env.requests.filter(r => r.url.includes('room/info'))).toHaveLength(3)
+  })
+
   it('权限 / 门禁 / 题面 / 房主反查 5s 内共用一次 room/info 回包', async () => {
     invalidateRoomInfoCache()
     env.replies['room/info'] = {

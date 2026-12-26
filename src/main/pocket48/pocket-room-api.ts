@@ -109,11 +109,15 @@ const roomInfoInflight = new Map<string, Promise<PocketEnvelope<Record<string, u
 /** 失效 room/info 短缓存：传 channelId 只清该频道，不传清全部 */
 export function invalidateRoomInfoCache(channelId?: string): void {
   if (channelId) {
+    roomPermissionCache.delete(channelId)
+    roomPermissionInflight.delete(channelId)
     roomInfoCache.delete(channelId)
     roomInfoInflight.delete(channelId)
     return
   }
   roomInfoGeneration++
+  roomPermissionCache.clear()
+  roomPermissionInflight.clear()
   roomInfoCache.clear()
   roomInfoInflight.clear()
 }
@@ -125,8 +129,6 @@ onSessionReset(() => {
   serverChannelCache.clear()
   serverChannelInflight.clear()
   clearStarServerMapCache()
-  roomPermissionCache.clear()
-  roomPermissionInflight.clear()
   invalidateRoomInfoCache()
   roomChannelInflight.clear()
   clearServerIconCache()
@@ -304,8 +306,11 @@ async function postRoomInfo(channelId: string, caller: string): Promise<PocketEn
       throwAuthExpired()
     debugRoomInfoEnvelope(channelId, caller, envelope)
     // 失效 / 换号后旧请求不得写回缓存
-    if (roomInfoGeneration === generation && roomInfoInflight.get(channelId) === task)
+    if (roomInfoGeneration === generation && roomInfoInflight.get(channelId) === task) {
+      // 新的门禁回包即使允许进房，也可能已经收回发言或送礼权限。
+      roomPermissionCache.delete(channelId)
       roomInfoCache.set(channelId, { envelope, at: Date.now() })
+    }
     return envelope
   }).finally(() => {
     if (roomInfoInflight.get(channelId) === task)
@@ -570,7 +575,7 @@ export async function getRoomServerIcons(serverIds: string[]): Promise<PocketRoo
  *   退到该 server 的直播频道（`channelName=直播`、`functionType=USER_LIVE`、`hasMsgBoard=0`），
  *   消息恒空页；`userFunction` 与 `channelStatus` 都判不出来。
  */
-export interface PocketRoomPermission {
+export interface PocketRoomPermission extends RoomInfoChannelMeta {
   /** 能否发文字；false = 该房间禁止发言（房间级全员禁言或个人禁言） */
   sendText: boolean
   /**
@@ -584,24 +589,11 @@ export interface PocketRoomPermission {
   roomRole: string
   /** 字段含义未确认：实测已关注成员的回包也可能为 false，勿用于关注/权限判断 */
   followFlag: boolean
-  /**
-   * 该频道是否有房间留言板（`channelInfo.hasMsgBoard`）；`false` = 已关闭/无留言板。
-   * 字段缺失时给 null，调用方不得据此推断
-   */
-  hasMsgBoard: boolean | null
-  /** 频道形态：0 主房间 / 1 小房间/额外频道 */
-  channelPocketType?: number
-  /** 访问策略：0 默认开放 / 1 口令 / 2 最近赠送过礼物 */
-  pocketAccessMode?: number
-  /** 频道功能类型：CHAT_CHANNEL / USER_LIVE / ... */
-  functionType?: string
-  /** server 类型：1 成员 server / 2 官方 server */
-  serverType?: number
 }
 
 /**
  * 拉取当前账号在指定频道的发言权限：未登录 / 无频道号返回 null；小房间暗号未通过时服务端回 2001，
- * 按失败上抛，调用方一律按「未知」处理（不据此禁用输入，最终仍由服务端拒绝）。
+ * 按失败上抛，界面视为未知，主进程在无法确认权限时拒绝发言和投递实时消息。
  * 走 30s 缓存并合并并发请求，否则发送路径与进房预热会把每条消息多打一次 room/info。
  */
 export async function getRoomPermissions(channelId: string): Promise<PocketRoomPermission | null> {
@@ -613,15 +605,16 @@ export async function getRoomPermissions(channelId: string): Promise<PocketRoomP
     return pending
 
   const task = fetchRoomPermissions(channelId).then((value) => {
-    roomPermissionCache.set(channelId, { value, at: Date.now() })
+    // 答题、换号期间失效的请求不得把旧权限写回。
+    if (roomPermissionInflight.get(channelId) === task)
+      roomPermissionCache.set(channelId, { value, at: Date.now() })
     return value
-  })
-  const guarded = task.finally(() => {
-    if (roomPermissionInflight.get(channelId) === guarded)
+  }).finally(() => {
+    if (roomPermissionInflight.get(channelId) === task)
       roomPermissionInflight.delete(channelId)
   })
-  roomPermissionInflight.set(channelId, guarded)
-  return guarded
+  roomPermissionInflight.set(channelId, task)
+  return task
 }
 
 async function fetchRoomPermissions(channelId: string): Promise<PocketRoomPermission | null> {
@@ -631,7 +624,7 @@ async function fetchRoomPermissions(channelId: string): Promise<PocketRoomPermis
   const envelope = await postRoomInfo(channelId, 'permissions')
   if (!envelope.success) {
     log('[pocket-auth] room/info 业务失败', channelId, envelope.status, envelope.message)
-    throw new Error(envelope.message || '获取房间发言权限失败')
+    throw new Error(envelope.message || '获取房间发言权限失败', { cause: classifyChannelGate(envelope) })
   }
   const content = (envelope.content || {}) as Record<string, unknown>
   const userFunction = (content.userFunction || {}) as Record<string, unknown>

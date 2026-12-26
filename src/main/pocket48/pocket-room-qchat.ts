@@ -9,6 +9,8 @@
 import type {
   PocketRoomBatch,
   PocketRoomQChatEnterResult,
+  PocketRoomQChatHistoryCursor,
+  PocketRoomQChatHistoryPage,
   PocketRoomQChatMessage,
   PocketRoomReplyTarget,
   PocketRoomSendResult,
@@ -24,6 +26,12 @@ import { buildRoomSendInput } from './room-message-payload'
 /** 冷却下限；实际取 max(本值, 服务端房间级 cdTime)——cdTime 才是真限流窗口（常规房间 10s） */
 const SEND_INTERVAL_MS = 1500
 
+interface RoomSubscriber {
+  onDestroyed: () => void
+  /** 仅用于收紧权限。普通窗口仍须通过服务端房间权限检查。 */
+  readOnly: boolean
+}
+
 interface ChannelState {
   serverId: string
   channelId: string
@@ -31,7 +39,7 @@ interface ChannelState {
    * 订阅该频道的窗口 → 该窗口的 destroyed 钩子。钩子必须随订阅一起摘：
    * 切房 A→B→A 会重新登记订阅，只删订阅者不摘钩子会逐次累积到监听上限。
    */
-  subscribers: Map<WebContents, () => void>
+  subscribers: Map<WebContents, RoomSubscriber>
   /** 本频道上次发送时刻：冷却按房间算（服务端 cdTime 是房间级） */
   lastSentAt: number
   /** 服务端房间级发言冷却（毫秒），进房预热写入；0 = 未知，按本地下限 */
@@ -42,6 +50,7 @@ interface ChannelState {
 
 interface RoomSession {
   client: NimQChatClient
+  generation: number
   accid: string
   channels: Map<string, ChannelState>
   /** 首次连接 / 重连进行中：此间的 onError 不代表「已断开」，别推 disconnected 翻转指示 */
@@ -55,15 +64,55 @@ function channelKey(serverId: string, channelId: string): string {
   return `${serverId}:${channelId}`
 }
 
-function pushBatch(session: RoomSession, batch: PocketRoomBatch): void {
-  if (batch.kind === 'message') {
-    const channel = session.channels.get(channelKey(batch.message.serverId, batch.message.channelId))
-    if (!channel)
+function isCurrentChannel(session: RoomSession, channel: ChannelState): boolean {
+  return session.generation === getSessionGeneration() && sessions.get(session.accid) === session
+    && session.channels.get(channelKey(channel.serverId, channel.channelId)) === channel
+}
+
+function isCurrentSubscriber(channel: ChannelState, sender: WebContents, subscriber: RoomSubscriber): boolean {
+  return !sender.isDestroyed() && channel.subscribers.get(sender) === subscriber
+}
+
+/** 使用已有的 room/info 短缓存与在途合并，校验失败时不投递消息、不发送。 */
+async function channelPermission(channel: ChannelState) {
+  const permission = await getRoomPermissions(channel.channelId)
+  if (permission?.channelId !== channel.channelId || (permission.serverId && permission.serverId !== channel.serverId))
+    return null
+  return permission
+}
+
+async function pushMessage(session: RoomSession, batch: Extract<PocketRoomBatch, { kind: 'message' }>): Promise<void> {
+  const channel = session.channels.get(channelKey(batch.message.serverId, batch.message.channelId))
+  const connection = session.client.confirmedConnection(batch.message.serverId, batch.message.channelId)
+  if (!channel || channel.subscribing || !connection || !isCurrentChannel(session, channel))
+    return
+  const targets = [...channel.subscribers].filter(([, subscriber]) => !subscriber.readOnly)
+  if (!targets.length)
+    return
+  let event: PocketRoomBatch = batch
+  try {
+    if (!await channelPermission(channel))
       return
-    for (const subscriber of channel.subscribers.keys()) {
-      if (!subscriber.isDestroyed())
-        sendIpc(subscriber, 'pocketRoomBatch', batch)
-    }
+  }
+  catch (error) {
+    // 服务端明确拒绝时不重试。网络异常只通知原窗口复查，不携带消息内容。
+    if (error instanceof Error && error.cause && typeof error.cause === 'object' && 'kind' in error.cause)
+      return
+    event = { kind: 'sync-needed', serverId: channel.serverId, channelId: channel.channelId }
+  }
+  if (!isCurrentChannel(session, channel) || session.client.confirmedConnection(channel.serverId, channel.channelId) !== connection)
+    return
+  for (const [sender, subscriber] of targets) {
+    if (isCurrentSubscriber(channel, sender, subscriber))
+      sendIpc(sender, 'pocketRoomBatch', event)
+  }
+}
+
+function pushBatch(session: RoomSession, batch: Exclude<PocketRoomBatch, { kind: 'sync-needed' }>): void {
+  if (batch.kind === 'message') {
+    void pushMessage(session, batch).catch(() => {
+      debug('[pocket-room-qchat] 无法确认房间权限，已丢弃实时消息')
+    })
     return
   }
   // 状态事件属于会话级，切房「先订新房再退旧房」期间同一窗口会在两个频道下出现，去重后只发一次
@@ -80,11 +129,11 @@ function pushBatch(session: RoomSession, batch: PocketRoomBatch): void {
 
 /** 摘掉窗口在该频道的订阅与 destroyed 钩子；不在订阅表返回 false（钩子与显式退订可能先后到达） */
 function detachSubscriber(channel: ChannelState, sender: WebContents): boolean {
-  const hook = channel.subscribers.get(sender)
-  if (!hook)
+  const subscriber = channel.subscribers.get(sender)
+  if (!subscriber)
     return false
   channel.subscribers.delete(sender)
-  sender.removeListener('destroyed', hook)
+  sender.removeListener('destroyed', subscriber.onDestroyed)
   return true
 }
 
@@ -119,11 +168,25 @@ function primeChannelCooldown(channel: ChannelState): void {
   })
 }
 
+/** 删除与送礼有各自的 HTTP 权限校验，额外拦住该窗口的只读订阅，不依赖长连接在线。 */
+export function assertRoomWriteAllowed(sender: WebContents, channelId: string): void {
+  if (sender.isDestroyed())
+    throw new Error('窗口已关闭')
+  if (typeof channelId !== 'string' || !channelId || channelId !== channelId.trim())
+    throw new Error('房间频道 ID 无效')
+  for (const session of sessions.values()) {
+    for (const channel of session.channels.values()) {
+      if (channel.channelId === channelId && channel.subscribers.get(sender)?.readOnly)
+        throw new Error('只读预览不允许此操作')
+    }
+  }
+}
+
 /** 销毁一个账号会话：摘掉所有订阅者钩子并通知其他窗口，随后销毁连接、移出会话表 */
 function discardSession(session: RoomSession, except?: WebContents, message = '房间连接已重置，请重试'): void {
   for (const channel of session.channels.values()) {
-    for (const [subscriber, hook] of channel.subscribers) {
-      subscriber.removeListener('destroyed', hook)
+    for (const [subscriber, { onDestroyed }] of channel.subscribers) {
+      subscriber.removeListener('destroyed', onDestroyed)
       if (message && subscriber !== except && !subscriber.isDestroyed())
         sendIpc(subscriber, 'pocketRoomBatch', { kind: 'status', status: 'disconnected', message })
     }
@@ -146,11 +209,12 @@ export async function handleRoomQChatEnter(
   sender: WebContents,
   forceReconnect = false,
   preferVisitor = false,
+  readOnly = false,
 ): Promise<PocketRoomQChatEnterResult> {
   // 本次登记（新建的频道条目 / 订阅者）：失败时原样摘除，别把幽灵订阅留在会话表里
   let createdChannel: ChannelState | null = null
   let enteredChannel: ChannelState | null = null
-  let addedSubscriber = false
+  let subscriber: RoomSubscriber | undefined
   let connectAuthExpired = false
   let session: RoomSession | null = null
   try {
@@ -169,6 +233,10 @@ export async function handleRoomQChatEnter(
     // appKey 是硬编码常量（后端不下发），不参与会话复用判定
     const appKey = IM_APP_KEY
     let activeSession = sessions.get(credentials.accid)
+    if (activeSession && activeSession.generation !== authGeneration) {
+      discardSession(activeSession)
+      activeSession = undefined
+    }
     if (!activeSession) {
       const client = new NimQChatClient({
         appKey,
@@ -181,7 +249,7 @@ export async function handleRoomQChatEnter(
         onDisconnected: () => pushBatch(session!, { kind: 'status', status: 'disconnected' }),
         onFatalAuthError: () => {
           // 旧账号 / 已销毁会话迟到的认证错误不能清除当前账号凭证，也不能发给已切走会话的窗口
-          if (!session || sessions.get(credentials.accid) !== session)
+          if (!session || session.generation !== getSessionGeneration() || sessions.get(credentials.accid) !== session)
             return
           const target = session
           pushBatch(target, {
@@ -204,7 +272,7 @@ export async function handleRoomQChatEnter(
         },
         onMessage: (message: PocketRoomQChatMessage) => pushBatch(session!, { kind: 'message', message }),
       })
-      activeSession = { client, accid: credentials.accid, channels: new Map(), establishing: false }
+      activeSession = { client, generation: authGeneration, accid: credentials.accid, channels: new Map(), establishing: false }
       sessions.set(credentials.accid, activeSession)
     }
     session = activeSession
@@ -218,13 +286,16 @@ export async function handleRoomQChatEnter(
     }
     enteredChannel = channel
     // 先登记订阅者再连接：连接过程的状态事件才能送到这个窗口
-    if (!channel.subscribers.has(sender)) {
-      const hook = () => {
+    subscriber = channel.subscribers.get(sender)
+    if (!subscriber || subscriber.readOnly !== readOnly) {
+      if (subscriber)
+        detachSubscriber(channel, sender)
+      const onDestroyed = () => {
         void leaveChannel(session!, key, sender)
       }
-      channel.subscribers.set(sender, hook)
-      addedSubscriber = true
-      sender.once('destroyed', hook)
+      subscriber = { onDestroyed, readOnly }
+      channel.subscribers.set(sender, subscriber)
+      sender.once('destroyed', onDestroyed)
     }
 
     if (!client.connected) {
@@ -244,6 +315,8 @@ export async function handleRoomQChatEnter(
         session.establishing = false
       }
     }
+    if (!isCurrentChannel(session, channel))
+      return { ok: false, message: '房间连接已变更，请重试' }
     // 新房频道显式订阅；并发进入同一频道时共享在途 Promise，确保返回 ok 时订阅已完成
     if (createdChannel) {
       const subscribePromise = client.subscribeChannel(serverId, channelId, preferVisitor).finally(() => {
@@ -252,37 +325,34 @@ export async function handleRoomQChatEnter(
       })
       channel.subscribing = subscribePromise
       await subscribePromise
-      // 订阅在途期间被 leave（退订/手动重连）摘除：本次订阅已作废，避免留下幽灵订阅；
-      // 若同频道已被新的 enter 重新登记（session.channels 里是同 key 的新对象），不重复退订
-      if (session.channels.get(key) !== channel || !channel.subscribers.has(sender)) {
-        if (!session.channels.has(key))
-          void client.unsubscribeChannel(serverId, channelId)
-        return { ok: false, message: '房间连接已变更，请重试' }
-      }
     }
     else if (channel.subscribing) {
       await channel.subscribing
     }
-    primeChannelCooldown(channel)
+    if (!client.confirmedConnection(serverId, channelId)
+      || !isCurrentChannel(session, channel) || !isCurrentSubscriber(channel, sender, subscriber)) {
+      if (createdChannel && !session.channels.has(key))
+        void client.unsubscribeChannel(serverId, channelId)
+      throw new Error('房间连接已变更，请重试')
+    }
+    if (!readOnly)
+      primeChannelCooldown(channel)
     return { ok: true }
   }
   catch (error) {
     // 进入 catch 时先判定本次会话是否仍是账号当前会话：后续清理可能移除它，迟到的认证错误不能误清已切新账号的凭证
-    const wasCurrentSession = !!session && sessions.get(session.accid) === session
+    const wasCurrentSession = !!session && session.generation === getSessionGeneration() && sessions.get(session.accid) === session
     // 摘除本次登记：订阅者撤掉（连同 destroyed 钩子）、空频道条目删掉、
     // 刚建且已无频道的会话连同连接一并销毁
-    if (session && addedSubscriber && enteredChannel) {
+    if (session && subscriber && enteredChannel?.subscribers.get(sender) === subscriber) {
       detachSubscriber(enteredChannel, sender)
       const key = channelKey(serverId, channelId)
       if (enteredChannel.subscribers.size === 0 && session.channels.get(key) === enteredChannel)
         session.channels.delete(key)
     }
     // 空频道会话一律销毁，不看 client.connected：连接成功但订阅失败时不保留空转连接
-    if (session && session.channels.size === 0) {
-      session.client.destroy()
-      if (sessions.get(session.accid) === session)
-        sessions.delete(session.accid)
-    }
+    if (session && sessions.get(session.accid) === session && session.channels.size === 0)
+      discardSession(session, undefined, '')
     const message = error instanceof Error ? error.message : String(error)
     if (connectAuthExpired) {
       if (!wasCurrentSession)
@@ -307,30 +377,98 @@ export async function handleRoomQChatLeave(serverId: string, channelId: string, 
   }
 }
 
-/** 按频道找会话：发送 / 删除都要求目标频道在当前订阅表内（防切房后发到旧频道） */
-function findSessionByChannel(serverId: string, channelId: string): RoomSession | null {
+/** 记录本次订阅对象，防止同一窗口退房重进后复用旧的在途响应。 */
+function findSubscription(serverId: string, channelId: string, sender: WebContents) {
   const key = channelKey(serverId, channelId)
   for (const session of sessions.values()) {
-    if (session.channels.has(key))
-      return session
+    const channel = session.channels.get(key)
+    if (!channel || channel.subscribing || session.generation !== getSessionGeneration())
+      continue
+    const subscriber = channel.subscribers.get(sender)
+    const connection = session.client.confirmedConnection(serverId, channelId)
+    if (connection && subscriber && !sender.isDestroyed()) {
+      return {
+        session,
+        channel,
+        subscriber,
+        assertCurrent() {
+          if (session.client.confirmedConnection(serverId, channelId) !== connection
+            || !isCurrentChannel(session, channel) || !isCurrentSubscriber(channel, sender, subscriber)) {
+            throw new Error('房间连接已变更，请重新进入房间')
+          }
+        },
+      }
+    }
   }
   return null
 }
 
 /**
- * 在房间频道发言：冷却 = max(1.5s, 服务端 cdTime)；目标频道必须在当前订阅表内。
- * 返回的**发送回显**由入参补全（ACK 只回 ID 与时刻），渲染层按 msgIdClient 与推送 / HTTP 回包三源去重。
+ * 读取已订阅频道的一页 QChat 历史（24/16）。只允许当前窗口在该频道订阅成功后调用：
+ * 门禁未通过的小房间先走 handleRoomQChatEnter 建只读订阅，再用这里分页；不额外建连接。
+ * 游标沿用原始协议时间与消息 ID（与牙牙消息一致），渲染层不参与时间单位换算。
  */
+export async function readRoomQChatHistory(
+  serverId: string,
+  channelId: string,
+  sender: WebContents,
+  before: PocketRoomQChatHistoryCursor | null = null,
+  limit = 100,
+): Promise<PocketRoomQChatHistoryPage> {
+  const subscription = findSubscription(serverId, channelId, sender)
+  if (!subscription)
+    throw new Error('房间历史尚未订阅，请重试')
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+    throw new Error('历史消息条数无效')
+  let endTime = Date.now()
+  let excludeMsgId: string | undefined
+  if (before) {
+    if (!Number.isSafeInteger(before.time) || before.time <= 0)
+      throw new Error('历史消息游标无效')
+    if (typeof before.excludeMsgId !== 'string' || !/^[1-9]\d{0,18}$/.test(before.excludeMsgId))
+      throw new Error('历史消息游标无效')
+    endTime = before.time
+    excludeMsgId = before.excludeMsgId
+  }
+  const messages = await subscription.session.client.getHistoryMessages({
+    serverId,
+    channelId,
+    beginTime: 0,
+    endTime,
+    ...(excludeMsgId ? { excludeMsgId } : {}),
+    limit,
+    reverse: false,
+  })
+  subscription.assertCurrent()
+  let oldest: PocketRoomQChatMessage | null = null
+  for (const message of messages) {
+    if (message.time > 0 && message.msgIdServer
+      && (!oldest || message.time <= oldest.time)) {
+      oldest = message
+    }
+  }
+  return {
+    messages,
+    nextCursor: messages.length >= limit && oldest
+      ? { time: oldest.time, excludeMsgId: oldest.msgIdServer }
+      : null,
+  }
+}
+
+/** 仅发起窗口的普通订阅可发言，冷却取本地下限与服务端 cdTime 的较大值。 */
 export async function sendRoomMessage(
   serverId: string,
   channelId: string,
+  sender: WebContents,
   text: string,
   reply?: PocketRoomReplyTarget,
 ): Promise<PocketRoomSendResult> {
-  const session = findSessionByChannel(serverId, channelId)
-  const channel = session?.channels.get(channelKey(serverId, channelId))
-  if (!session || !channel)
+  const subscription = findSubscription(serverId, channelId, sender)
+  if (!subscription)
     throw new Error('房间连接已失效，请重新进入房间')
+  if (subscription.subscriber.readOnly)
+    throw new Error('只读预览不允许此操作')
+  const { session, channel } = subscription
   const now = Date.now()
   // cdTime 是服务端真正的限流窗口（常规房间 10s），只按本地下限放行等于把拒绝留给服务端
   const cooldownMs = Math.max(SEND_INTERVAL_MS, channel.cooldownMs)
@@ -342,6 +480,13 @@ export async function sendRoomMessage(
   // 等待资料期间若切换账号，长连接已被 reset 掉：不能用旧会话继续发消息
   if (sessions.get(session.accid) !== session)
     throw new Error('登录状态已变更，请重新进入房间')
+  subscription.assertCurrent()
+  const permission = await channelPermission(channel)
+  subscription.assertCurrent()
+  if (!permission)
+    throw new Error('无法确认房间访问权限')
+  if (!permission.sendText)
+    throw new Error('当前房间禁止发言')
   const input = buildRoomSendInput({ serverId, channelId, text, reply, profile })
   // 在拉取资料后、即将发出前记录冷却起点，避免资料请求耗时挤占服务端 cdTime 窗口
   channel.lastSentAt = Date.now()
@@ -386,6 +531,5 @@ export function resetRoomQChatSessions(): void {
 /** 应用退出前清理全部会话；由 app.ts 的 before-quit 显式调用 */
 export function cleanupRoomQChatSessions(): void {
   for (const session of sessions.values())
-    session.client.destroy()
-  sessions.clear()
+    discardSession(session, undefined, '')
 }

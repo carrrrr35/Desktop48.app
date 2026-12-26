@@ -4,10 +4,12 @@ import { decodePacket, decodeProperties, encodeProperties, encodeVarint } from '
 import {
   buildNimLoginPacket,
   buildQChatEnterVisitorBody,
+  buildQChatHistoryProperties,
   buildQChatLoginPacket,
   buildQChatMessageProperties,
   buildQChatSubscriptionBody,
   decodeQChatEnterVisitorFailures,
+  decodeQChatHistoryMessages,
   decodeQChatStringArray,
   FATAL_AUTH_CODES,
   isFatalAuthError,
@@ -253,6 +255,87 @@ describe('nim-qchat / 推送解码（24/11）', () => {
     expect(raw.type).toBe(0)
     expect(raw.body).toBe('')
     expect(raw.msgIdClient).toBe('')
+  })
+})
+
+describe('nim-qchat / 历史消息（24/16）', () => {
+  it('查询属性表：房间、起止时间、排除 ID、条数、方向', () => {
+    expect(buildQChatHistoryProperties({
+      serverId: '1001',
+      channelId: '2002',
+      beginTime: 100,
+      endTime: 1728000000000,
+      excludeMsgId: '998877',
+      limit: 30,
+      reverse: true,
+    })).toEqual({
+      1: '1001',
+      2: '2002',
+      3: 100,
+      4: 1728000000000,
+      5: '998877',
+      6: 30,
+      7: 1,
+    })
+  })
+
+  it('历史回包：varint(条数) + N × 属性表（每张表以属性个数开头，不是字节长度）', () => {
+    const first = encodeProperties({
+      1: 'srv-1',
+      2: 'ch-1',
+      3: 'acc-1',
+      6: '成员甲',
+      7: 1728000009,
+      9: 0,
+      10: '最新一条',
+      12: '{"user":{}}',
+      13: 'client-1',
+      14: 'server-1',
+    })
+    const second = encodeProperties({
+      1: 'srv-1',
+      2: 'ch-1',
+      3: 'acc-2',
+      7: 1728000008,
+      9: 100,
+      11: '{"messageType":"REPLY"}',
+      13: 'client-2',
+      14: 'server-2',
+    })
+    const body = Buffer.concat([encodeVarint(2), first, second])
+
+    const messages = decodeQChatHistoryMessages(body)
+    expect(messages).toHaveLength(2)
+    expect(messages[0]).toMatchObject({
+      serverId: 'srv-1',
+      channelId: 'ch-1',
+      fromAccount: 'acc-1',
+      time: 1728000009,
+      body: '最新一条',
+      msgIdClient: 'client-1',
+      msgIdServer: 'server-1',
+    })
+    expect(messages[1]).toMatchObject({
+      serverId: 'srv-1',
+      channelId: 'ch-1',
+      fromAccount: 'acc-2',
+      time: 1728000008,
+      type: 100,
+      attachment: '{"messageType":"REPLY"}',
+      msgIdClient: 'client-2',
+    })
+  })
+
+  it('历史回包空体 / 0 条 = 空数组；截断或误按字节长度解析则报错而非静默吞消息', () => {
+    expect(decodeQChatHistoryMessages(Buffer.alloc(0))).toEqual([])
+    expect(decodeQChatHistoryMessages(encodeVarint(0))).toEqual([])
+
+    const props = encodeProperties({ 1: 'srv-1', 2: 'ch-1', 10: '一条消息' })
+    const complete = Buffer.concat([encodeVarint(1), props])
+    expect(() => decodeQChatHistoryMessages(complete.subarray(0, complete.length - 2))).toThrow('属性不完整')
+    // 大小前缀若被误当成字节长度，正好会在真实回包上报用户遇到的错误
+    expect(() => decodeQChatHistoryMessages(Buffer.concat([encodeVarint(1), encodeVarint(props.length), props])))
+      .toThrow('属性不完整')
   })
 })
 

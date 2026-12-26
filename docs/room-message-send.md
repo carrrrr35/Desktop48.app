@@ -9,8 +9,8 @@
 | 模块                                      | 职责                                                                 |
 | ----------------------------------------- | -------------------------------------------------------------------- |
 | `src/main/pocket48/nim-common.ts`         | varint / 属性表编解码 / RC4 / RSA 握手（与 `nim-chatroom.ts` 共用）  |
-| `src/main/pocket48/nim-qchat.ts`          | QChat 协议客户端：LBS、NIM 登录、QChat 登录、订阅、收发、重连        |
-| `src/main/pocket48/pocket-room-qchat.ts`  | 账号级会话复用、频道引用计数、发言冷却（`cdTime`）、精准投递与回显合成 |
+| `src/main/pocket48/nim-qchat.ts`          | QChat 协议客户端：LBS、NIM 登录、QChat 登录、订阅、历史查询、收发、重连 |
+| `src/main/pocket48/pocket-room-qchat.ts`  | 账号级会话复用、频道引用计数、历史读取、发言冷却（`cdTime`）、精准投递与回显合成 |
 | `src/main/pocket48/room-message-payload.ts` | 构造文本 / 回复报文与 `ext.user` 发言者资料快照                    |
 | `src/renderer/src/composables/use-pocket-rooms.ts` | 串行同步订阅（`syncQChatChannel`）、发送/删除编排、冷却倒数镜像 |
 | `src/renderer/src/pages/Rooms.vue`        | 输入条、发言阻断提示、按频道草稿暂存、右键回复/删除入口              |
@@ -44,6 +44,7 @@
 | 3    | 索取 QChat 服务器地址列表                          | `24` / `1`                      | 返回候选地址数组（重连时轮询使用）                      |
 | 4    | QChat 登录                                         | `24` / `2`                      | 使用硬编码常量 `IM_APP_KEY` 与 `accid` / `imToken`      |
 | 5    | 订阅频道（正式成员优先，业务拒绝回退访客）        | `24`/`15` 或 `25`/`10` → `25`/`9` | 访客先 25/10 进入 server 再 25/9 订阅；心跳 `1`/`2`（15s）；订阅超时 2s 同连接重发一次 |
+| 6    | 读取频道历史（仅未解锁小房间只读预览）            | `24` / `16`                     | 属性 `{1:server,2:channel,3:begin,4:end,5:excludeMsgId,6:limit,7:reverse}`；回包 `varint(count)` + 每条属性表（以属性个数开头，不是字节长度），复用 24/11 的消息归一 |
 
 > **订阅身份（APK 证据，Pocket48 7.1.44）**：`ChannelMsgViewModel` 按 `visitor` 选择 `MessageManger.subscribeChannel`（成员，`QChatSubscribeChannelParam(CHANNEL_MSG, SUB)` → `24/15`）或 `subscribeChannelAsVisitor`（访客，`QChatSubscribeChannelAsVisitorParam` → `25/9`）；进房入口按 `JumpResp.isFriend()` 计算 `visitor`（非好友/未关注为访客，好友为成员）。SDK 报文操作属性：成员 `{1:1, 2:1}`、访客 `{1:6, 2:1}`。官方 server（`serverType=2`）在 QChat 订阅上没有特殊分支。
 >
@@ -56,6 +57,8 @@
 > **历史排查记录**：「进入袋王官方频道后订阅很慢，再切回成员也慢」的根因不在 QChat 订阅身份或官方 server，而是官方号默认消息范围 `all` 与成员房 `member` 互切时触发了 `messageScope` watcher，重拉消息并推进 `selectRequestId`，把 `openChannel` 打断在 `syncQChatChannel()` 之前。修复见 `room-message-pipeline.md`。
 
 > 应答匹配必须同时比对 `serial` 与服务号/指令号，避免同 serial 的 `24/11` 推送顶替请求应答。
+
+> **历史查询（`24/16`）**：回包每条属性表与推送同构，逐条校验 `serverId/channelId` 防串房。渲染层仅对命中本地入口秘钥的账号、在暗号门槛小房间未解锁时使用：先复用同一账号级 QChat 会话订阅频道，再读一页历史作为只读预览；不轮询 HTTP、不接收实时推送、不开放发言 / 回复 / 删除 / 送礼。游标为原始协议 `{ time, excludeMsgId }`，上翻原样回传。服务端答题通过后清掉预览态，恢复正常的 HTTP 首屏与轮询 / 推送链路。
 
 ### 3.2 发送、回显与删除
 
@@ -71,10 +74,12 @@
 - **发言阻断（`speakBlock`）**：
   - `unfollowed`：成员仅在本地关注或为临时房间（未在口袋账号关注），服务端不接受发言。
   - `muted`：`im/team/room/info` 的 `userFunction.sendText === false`（房间级或个人禁言），输入框直接展示禁言态并拦截点击。
+- **窗口隔离**。窗口登记后只能收到连接状态。主进程还会检查当前连接是否已确认订阅，按窗口拦截只读模式下的实时消息、发送、删除和送礼。普通订阅也要通过 `room/info` 权限检查。检查期间退出、重入或换号，旧结果作废。
 - **发言冷却**：主进程进房时异步预热服务端 `cdTime`（常规房间 10s / 禁言房 30s），实际冷却取 `max(1500ms, cdTime)`；冷却起点在拉取发言资料完成后记录，发送失败即清零冷却。渲染层同步镜像倒数与禁用态。
 - **IPC 通道**（`ipc-contract.d.ts` ↔ `preload/index.ts` ↔ `register-pocket-ipc.ts`）：
-  - `pocketRoomQChatEnter(serverId, channelId, forceReconnect?, preferVisitor?)`
+  - `pocketRoomQChatEnter(serverId, channelId, forceReconnect?, preferVisitor?, readOnly?)`
   - `pocketRoomQChatLeave(serverId, channelId)`
+  - `pocketGetRoomQChatHistory(serverId, channelId, before?, limit?)`（仅已订阅频道可读）
   - `pocketSendRoomMessage(serverId, channelId, text, reply?)`
   - `pocketDeleteRoomMessage(channelId, msgIdClient, msgTime)`
   - 推送事件：`pocketRoomBatch`（`status` | `message`）
